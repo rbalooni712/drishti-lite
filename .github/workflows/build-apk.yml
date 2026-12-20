@@ -1,0 +1,511 @@
+# Builds the DRISHTI LITE APK in the cloud. No Android Studio needed.
+# Runs on every push, or by hand from Actions -> Build APK -> Run workflow.
+name: Build APK
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      # Works whether the project sits at the top level or inside a subfolder.
+      - name: Find the project folder
+        id: root
+        run: |
+          set -e
+          F="$(find . -name settings.gradle.kts -not -path './.git/*' | head -1)"
+          if [ -z "$F" ]; then
+            echo "settings.gradle.kts not found. Did all the project files upload?"
+            ls -la
+            exit 1
+          fi
+          D="$(dirname "$F")"
+          echo "dir=$D" >> "$GITHUB_OUTPUT"
+          echo "Project root: $D"
+
+      # Catches the two mistakes a non-Android compiler cannot see: a Compose
+      # symbol used without its import, and a theme colour that no longer
+      # exists. Both have broken this build; each costs ~4 minutes to find
+      # the slow way, and under a second here.
+      - name: Check Kotlin imports and theme references
+        working-directory: ${{ steps.root.outputs.dir }}
+        run: python3 tools/host-tests/check_imports.py
+
+      - name: Install NDK and CMake
+        run: |
+          set -e
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          SDKMANAGER="$(ls "$SDK"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -1)"
+          [ -z "$SDKMANAGER" ] && SDKMANAGER="$(ls "$SDK"/tools/bin/sdkmanager 2>/dev/null | head -1)"
+          echo "Using $SDKMANAGER"
+          yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+          "$SDKMANAGER" --install \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;27.0.12077973" \
+            "cmake;3.22.1"
+
+      - name: Build debug APK
+        working-directory: ${{ steps.root.outputs.dir }}
+        run: |
+          chmod +x ./gradlew
+          # Tee into a log the failure step below can grep. Without this the
+          # "why it failed" step has nothing to read and prints an empty block.
+          set -o pipefail
+          ./gradlew assembleDebug --no-daemon --stacktrace 2>&1 | tee build-output.log
+
+      - name: Collect the APK
+        working-directory: ${{ steps.root.outputs.dir }}
+        run: |
+          mkdir -p out
+          cp app/build/outputs/apk/debug/app-debug.apk out/drishti-lite.apk
+          ls -la out
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: drishti-lite-apk
+          path: ${{ steps.root.outputs.dir }}/out/*.apk
+          retention-days: 3
+
+      # Gives a permanent direct download link for the phone.
+      - name: Publish APK to the "latest" release
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete latest --yes 2>/dev/null || true
+          gh release create latest "${{ steps.root.outputs.dir }}/out/drishti-lite.apk" \
+            --title "DRISHTI LITE - latest build" \
+            --notes "Debug APK from commit ${GITHUB_SHA}. Open on the phone and allow 'install unknown apps'."
+
+      - name: Show why the build failed
+        if: failure()
+        working-directory: ${{ steps.root.outputs.dir }}
+        run: |
+          if [ ! -f build-output.log ]; then
+            echo "No build log was produced: the failure happened before Gradle ran."
+            exit 0
+          fi
+          echo "=============== KOTLIN COMPILE ERRORS ==============="
+          grep -E "^e: " build-output.log | sed 's|file:///home/runner/work/[^/]*/[^/]*/||' | head -40 || true
+          echo
+          echo "=============== C / C++ ERRORS ==============="
+          grep -iE "error:|FAILED:" build-output.log | grep -viE "^e: " | head -20 || true
+          echo
+          echo "=============== GRADLE SUMMARY ==============="
+          sed -n '/What went wrong/,/^\* Try/p' build-output.log | head -25 || true
+
+  # ---------------------------------------------------------------------------
+  # Desktop test bench: the same Detector, driven by a HackRF plugged into a
+  # Windows laptop. Produces a .exe with a Java runtime bundled, so nothing
+  # needs installing to run it.
+  # ---------------------------------------------------------------------------
+  desktop:
+    # Must follow the APK job: that job deletes and recreates the "latest"
+    # release, which would wipe or race with an upload happening at the same
+    # time. Runs even if the APK build fails, so a broken app still gives a
+    # working test bench.
+    needs: build
+    if: always()
+    runs-on: windows-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Find the project folder
+        id: root
+        shell: bash
+        run: |
+          set -e
+          F="$(find . -name settings.gradle.kts -not -path './.git/*' | head -1)"
+          if [ -z "$F" ]; then echo "project not found"; exit 1; fi
+          echo "dir=$(dirname "$F")" >> "$GITHUB_OUTPUT"
+
+      - name: Download the Kotlin compiler
+        shell: pwsh
+        run: |
+          $url = "https://github.com/JetBrains/kotlin/releases/download/v2.0.21/kotlin-compiler-2.0.21.zip"
+          Invoke-WebRequest -Uri $url -OutFile "$env:RUNNER_TEMP\kotlinc.zip"
+          Expand-Archive -Path "$env:RUNNER_TEMP\kotlinc.zip" -DestinationPath "$env:RUNNER_TEMP\kotlin" -Force
+          Get-ChildItem "$env:RUNNER_TEMP\kotlin\kotlinc\bin" | Select-Object -First 5
+
+      - name: Build the desktop jar
+        working-directory: ${{ steps.root.outputs.dir }}
+        shell: bash
+        run: |
+          set -e
+          KHOME="$RUNNER_TEMP/kotlin/kotlinc"
+          CORE=app/src/main/java/com/drishti/lite/core
+          mkdir -p build-desktop/classes build-desktop/jarin
+          # Only the two platform-independent files are shared with the app,
+          # so what runs here is the phone's own detection code.
+          # kotlinc.bat, not the shell script: this is a Windows runner.
+          "$KHOME/bin/kotlinc.bat" \
+            "$CORE/Detector.kt" "$CORE/ScanSettings.kt" \
+            tools/desktop/src/*.kt \
+            -jvm-target 17 -d build-desktop/classes
+          cp "$KHOME/lib/kotlin-stdlib.jar" build-desktop/jarin/kotlin-stdlib.jar
+          printf 'Main-Class: com.drishti.desktop.Main\nClass-Path: kotlin-stdlib.jar\n' > build-desktop/manifest.txt
+          jar cfm build-desktop/jarin/drishti-desktop.jar build-desktop/manifest.txt -C build-desktop/classes .
+          ls -la build-desktop/jarin
+
+      - name: Package a Windows app with a bundled Java runtime
+        working-directory: ${{ steps.root.outputs.dir }}
+        shell: bash
+        run: |
+          set -e
+          jpackage \
+            --type app-image \
+            --name DrishtiDesktop \
+            --input build-desktop/jarin \
+            --main-jar drishti-desktop.jar \
+            --main-class com.drishti.desktop.Main \
+            --win-console \
+            --dest dist
+          cp tools/desktop/README.md dist/DrishtiDesktop/HOW-TO-USE.md || true
+          powershell -Command "Compress-Archive -Path dist/DrishtiDesktop -DestinationPath drishti-desktop-windows.zip -Force"
+          cp build-desktop/jarin/drishti-desktop.jar .
+          cp build-desktop/jarin/kotlin-stdlib.jar .
+          ls -la drishti-desktop-windows.zip drishti-desktop.jar
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: drishti-desktop-windows
+          path: |
+            ${{ steps.root.outputs.dir }}/drishti-desktop-windows.zip
+            ${{ steps.root.outputs.dir }}/drishti-desktop.jar
+            ${{ steps.root.outputs.dir }}/kotlin-stdlib.jar
+          retention-days: 3
+
+      - name: Attach to the "latest" release
+        continue-on-error: true
+        working-directory: ${{ steps.root.outputs.dir }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          gh release upload latest drishti-desktop-windows.zip --clobber
+
+  # ---------------------------------------------------------------------------
+  # The tests that catch the faults a compile cannot: phantom detections,
+  # noise statistics, band coverage. These found every bug in this project so
+  # far, so they run on every push rather than only when I remember to.
+  # ---------------------------------------------------------------------------
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Find the project folder
+        id: root
+        run: |
+          d=$(dirname $(find . -name settings.gradle.kts -not -path '*/node_modules/*' | head -1))
+          echo "dir=$d" >> $GITHUB_OUTPUT
+
+      - name: Native engine and sweep-processor tests
+        working-directory: ${{ steps.root.outputs.dir }}
+        run: |
+          CPP=app/src/main/cpp
+          # Every engine source EXCEPT native-lib.cpp, which needs the JNI
+          # headers and is compiled by Gradle, not here.
+          #
+          # Globbed rather than listed. Adding video_demod.cpp broke this step
+          # because the list was somewhere else and nobody updated it; a glob
+          # cannot fall out of step with the directory it describes.
+          ENGINE_SRCS=$(ls $CPP/*.cpp | grep -v native-lib)
+          echo "engine sources: $ENGINE_SRCS"
+          gcc -std=c11 -O2 -I$CPP/third_party/libhackrf -I$CPP/third_party/libusb/libusb \
+            -c tools/host-tests/hackrf_stub.c -o /tmp/hackrf_stub.o
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror \
+            -I$CPP -I$CPP/third_party/libhackrf -I$CPP/third_party/libusb/libusb \
+            -o /tmp/test_engine tools/host-tests/test_engine.cpp \
+            $ENGINE_SRCS /tmp/hackrf_stub.o -lpthread
+          /tmp/test_engine
+
+      - name: Download the Kotlin compiler
+        run: |
+          curl -sSL -o /tmp/kotlinc.zip \
+            https://github.com/JetBrains/kotlin/releases/download/v2.0.21/kotlin-compiler-2.0.21.zip
+          unzip -q /tmp/kotlinc.zip -d /tmp/kotlin
+          echo "/tmp/kotlin/kotlinc/bin" >> $GITHUB_PATH
+
+      - name: Detector, noise and band-coverage tests
+        working-directory: ${{ steps.root.outputs.dir }}
+        run: |
+          set -eo pipefail
+          CORE=app/src/main/java/com/drishti/lite/core
+          STDLIB=/tmp/kotlin/kotlinc/lib/kotlin-stdlib.jar
+          kotlinc -nowarn $CORE/Detector.kt $CORE/ScanSettings.kt tools/host-tests/DetectorTest.kt -d /tmp/t_det
+          java -Xmx2g -cp /tmp/t_det:$STDLIB DetectorTestKt
+
+      - name: DC-spike and IQ tests
+        working-directory: ${{ steps.root.outputs.dir }}
+        run: |
+          set -eo pipefail
+          CORE=app/src/main/java/com/drishti/lite/core
+          STDLIB=/tmp/kotlin/kotlinc/lib/kotlin-stdlib.jar
+          kotlinc -nowarn $CORE/Detector.kt $CORE/ScanSettings.kt \
+            tools/desktop/src/IqProcessor.kt tools/host-tests/IqDcTest.kt -d /tmp/t_iq
+          java -cp /tmp/t_iq:$STDLIB IqDcTestKt
+
+      - name: Remote ID tests (ASTM F3411 decode, tracking, fusion)
+        working-directory: ${{ steps.root.outputs.dir }}
+        run: |
+          set -eo pipefail
+          CORE=app/src/main/java/com/drishti/lite/core
+          STDLIB=/tmp/kotlin/kotlinc/lib/kotlin-stdlib.jar
+          kotlinc -nowarn $CORE/Detector.kt $CORE/ScanSettings.kt \
+            $CORE/rid/OpenDroneId.kt $CORE/rid/RidMessage.kt $CORE/rid/RidTracker.kt \
+            $CORE/rid/Geo.kt $CORE/rid/Fusion.kt $CORE/AlarmLevel.kt $CORE/rid/WifiScanPacer.kt \
+            $CORE/sig/Signatures.kt $CORE/sig/DroneCatalog.kt \
+            tools/host-tests/RemoteIdTest.kt -d /tmp/t_rid
+          java -cp /tmp/t_rid:$STDLIB RemoteIdTestKt
+
+      - name: DJI DroneID and signature-matching tests
+        working-directory: ${{ steps.root.outputs.dir }}
+        run: |
+          set -eo pipefail
+          CORE=app/src/main/java/com/drishti/lite/core
+          STDLIB=/tmp/kotlin/kotlinc/lib/kotlin-stdlib.jar
+          kotlinc -nowarn $CORE/Detector.kt $CORE/ScanSettings.kt \
+            $CORE/rid/OpenDroneId.kt $CORE/rid/RidMessage.kt $CORE/rid/RidTracker.kt \
+            $CORE/rid/Geo.kt $CORE/rid/Fusion.kt $CORE/AlarmLevel.kt $CORE/rid/DjiDroneId.kt \
+            $CORE/sig/Signatures.kt $CORE/sig/DroneCatalog.kt \
+            tools/host-tests/DjiSigTest.kt -d /tmp/t_dji
+          java -Xmx2g -cp /tmp/t_dji:$STDLIB DjiSigTestKt
+
+      - name: Detection pipeline tests (Operator ID, event bus, history)
+        working-directory: ${{ steps.root.outputs.dir }}
+        run: |
+          set -eo pipefail
+          CORE=app/src/main/java/com/drishti/lite/core
+          STDLIB=/tmp/kotlin/kotlinc/lib/kotlin-stdlib.jar
+          kotlinc -nowarn $CORE/Detector.kt $CORE/ScanSettings.kt \
+            $CORE/DetectionEvent.kt $CORE/DetectionBus.kt \
+            $CORE/Correlate.kt $CORE/ScanSummary.kt \
+            $CORE/rid/OpenDroneId.kt $CORE/rid/RidMessage.kt $CORE/rid/RidTracker.kt \
+            $CORE/rid/Geo.kt $CORE/rid/RidHistory.kt $CORE/rid/DjiDroneId.kt \
+            $CORE/gnss/GnssWatch.kt $CORE/sig/Signatures.kt $CORE/sig/DroneCatalog.kt \
+            $CORE/sig/ApBehaviour.kt \
+            tools/host-tests/PipelineTest.kt -d /tmp/t_pipe
+          java -cp /tmp/t_pipe:$STDLIB PipelineTestKt
+
+      - name: Behavioural Wi-Fi tests (no name list, false-alarm rate)
+        working-directory: ${{ steps.root.outputs.dir }}
+        run: |
+          set -eo pipefail
+          CORE=app/src/main/java/com/drishti/lite/core
+          STDLIB=/tmp/kotlin/kotlinc/lib/kotlin-stdlib.jar
+          kotlinc -nowarn $CORE/Detector.kt $CORE/ScanSettings.kt $CORE/Correlate.kt \
+            $CORE/sig/Signatures.kt $CORE/sig/DroneCatalog.kt $CORE/sig/ApBehaviour.kt \
+            tools/host-tests/ApBehaviourTest.kt -d /tmp/t_apb
+          java -Xmx2g -cp /tmp/t_apb:$STDLIB ApBehaviourTestKt
+
+      - name: Video demodulator tests
+        working-directory: ${{ steps.root.outputs.dir }}
+        run: |
+          set -eo pipefail
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror \
+            -Iapp/src/main/cpp \
+            -o /tmp/test_video tools/host-tests/test_video.cpp app/src/main/cpp/video_demod.cpp
+          /tmp/test_video
+
+      - name: RC dwell tests (packet-period detection from raw IQ)
+        working-directory: ${{ steps.root.outputs.dir }}
+        run: |
+          set -eo pipefail
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror \
+            -Iapp/src/main/cpp \
+            -o /tmp/test_rc_dwell tools/host-tests/test_rc_dwell.cpp app/src/main/cpp/rc_dwell.cpp
+          /tmp/test_rc_dwell
+
+      - name: Drone network name tests
+        working-directory: ${{ steps.root.outputs.dir }}
+        run: |
+          set -eo pipefail
+          CORE=app/src/main/java/com/drishti/lite/core
+          kotlinc -nowarn $CORE/sig/DroneSsids.kt tools/host-tests/NameMatchTest.kt -d /tmp/t_name
+          java -cp /tmp/t_name:/tmp/kotlin/kotlinc/lib/kotlin-stdlib.jar NameMatchTestKt
+
+      - name: Track export tests (KML / GPX)
+        working-directory: ${{ steps.root.outputs.dir }}
+        run: |
+          set -eo pipefail
+          CORE=app/src/main/java/com/drishti/lite/core
+          STDLIB=/tmp/kotlin/kotlinc/lib/kotlin-stdlib.jar
+          kotlinc -nowarn $CORE/Detector.kt $CORE/ScanSettings.kt \
+            $CORE/rid/OpenDroneId.kt $CORE/rid/RidMessage.kt $CORE/rid/RidTracker.kt \
+            $CORE/rid/Geo.kt $CORE/TrackExport.kt \
+            tools/host-tests/TrackExportTest.kt -d /tmp/t_track
+          java -cp /tmp/t_track:$STDLIB TrackExportTestKt
+
+      - name: Threat confirmation tests (RC confirmer, video line sync, registry hold)
+        working-directory: ${{ steps.root.outputs.dir }}
+        run: |
+          set -eo pipefail
+          CORE=app/src/main/java/com/drishti/lite/core
+          STDLIB=/tmp/kotlin/kotlinc/lib/kotlin-stdlib.jar
+          kotlinc -nowarn $CORE/Detector.kt $CORE/ScanSettings.kt $CORE/confirm/*.kt \
+            tools/host-tests/ThreatTest.kt -d /tmp/t_threat
+          java -cp /tmp/t_threat:$STDLIB ThreatTestKt
+
+      - name: DJI DroneID decode tests (C++ against the Pi encoder's vectors)
+        working-directory: ${{ steps.root.outputs.dir }}
+        run: |
+          set -eo pipefail
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror \
+            -Iapp/src/main/cpp \
+            -o /tmp/test_droneid tools/host-tests/test_droneid.cpp app/src/main/cpp/droneid.cpp
+          /tmp/test_droneid tools/host-tests/droneid-vectors
+
+      - name: DJI DroneID hunt tests (centres, sticky look, confirmation)
+        working-directory: ${{ steps.root.outputs.dir }}
+        run: |
+          set -eo pipefail
+          CORE=app/src/main/java/com/drishti/lite/core
+          STDLIB=/tmp/kotlin/kotlinc/lib/kotlin-stdlib.jar
+          kotlinc -nowarn $CORE/Detector.kt $CORE/ScanSettings.kt $CORE/confirm/*.kt \
+            tools/host-tests/DroneIdTest.kt -d /tmp/t_did
+          java -cp /tmp/t_did:$STDLIB DroneIdTestKt
+
+      - name: Siren tests (acknowledge, silence, re-alarm)
+        working-directory: ${{ steps.root.outputs.dir }}
+        run: |
+          set -eo pipefail
+          CORE=app/src/main/java/com/drishti/lite/core
+          STDLIB=/tmp/kotlin/kotlinc/lib/kotlin-stdlib.jar
+          kotlinc -nowarn $CORE/SirenPolicy.kt tools/host-tests/SirenTest.kt -d /tmp/t_siren
+          java -cp /tmp/t_siren:$STDLIB SirenTestKt
+
+      - name: Direction finding tests (body-shield bearing, triangulation)
+        working-directory: ${{ steps.root.outputs.dir }}
+        run: |
+          set -eo pipefail
+          CORE=app/src/main/java/com/drishti/lite/core
+          STDLIB=/tmp/kotlin/kotlinc/lib/kotlin-stdlib.jar
+          kotlinc -nowarn $CORE/df/DirectionFinder.kt $CORE/df/Triangulation.kt $CORE/rid/Geo.kt tools/host-tests/DirectionTest.kt -d /tmp/t_df
+          java -cp /tmp/t_df:$STDLIB DirectionTestKt
+
+      - name: Motion tests (approaching, moving away, holding, direction)
+        working-directory: ${{ steps.root.outputs.dir }}
+        run: |
+          set -eo pipefail
+          CORE=app/src/main/java/com/drishti/lite/core
+          STDLIB=/tmp/kotlin/kotlinc/lib/kotlin-stdlib.jar
+          kotlinc -nowarn $CORE/Motion.kt $CORE/rid/Geo.kt tools/host-tests/MotionTest.kt -d /tmp/t_motion
+          java -cp /tmp/t_motion:$STDLIB MotionTestKt
+
+      - name: Wideband look tests (video vs Wi-Fi from one capture)
+        working-directory: ${{ steps.root.outputs.dir }}
+        run: |
+          set -eo pipefail
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror -Iapp/src/main/cpp \
+            -o /tmp/test_wideband tools/host-tests/test_wideband.cpp app/src/main/cpp/wideband.cpp
+          /tmp/test_wideband
+
+      - name: Side-band tests (digital FPV, 1.2 GHz video, sub-GHz RC)
+        working-directory: ${{ steps.root.outputs.dir }}
+        run: |
+          set -eo pipefail
+          CORE=app/src/main/java/com/drishti/lite/core
+          STDLIB=/tmp/kotlin/kotlinc/lib/kotlin-stdlib.jar
+          kotlinc -nowarn $CORE/Detector.kt $CORE/ScanSettings.kt $CORE/confirm/*.kt \
+            tools/host-tests/SideBandTest.kt -d /tmp/t_side
+          java -cp /tmp/t_side:$STDLIB SideBandTestKt
+
+      - name: Map geometry tests (scale, north-up projection)
+        working-directory: ${{ steps.root.outputs.dir }}
+        run: |
+          set -eo pipefail
+          CORE=app/src/main/java/com/drishti/lite/core
+          STDLIB=/tmp/kotlin/kotlinc/lib/kotlin-stdlib.jar
+          kotlinc -nowarn $CORE/MapGeometry.kt $CORE/rid/Geo.kt \
+            tools/host-tests/MapGeometryTest.kt -d /tmp/t_map
+          java -cp /tmp/t_map:$STDLIB MapGeometryTestKt
+
+      - name: State churn tests (the fast path must not recompose the screen)
+        working-directory: ${{ steps.root.outputs.dir }}
+        run: |
+          set -eo pipefail
+          CORE=app/src/main/java/com/drishti/lite/core
+          STDLIB=/tmp/kotlin/kotlinc/lib/kotlin-stdlib.jar
+          kotlinc -nowarn $CORE/Detector.kt $CORE/ScanSettings.kt $CORE/AlarmLevel.kt \
+            $CORE/ScanState.kt $CORE/df/DirectionFinder.kt $CORE/df/Triangulation.kt $CORE/Motion.kt $CORE/MapGeometry.kt $CORE/confirm/ThreatRegistry.kt $CORE/DetectionEvent.kt $CORE/DetectionBus.kt \
+            $CORE/Correlate.kt $CORE/ScanSummary.kt \
+            $CORE/rid/OpenDroneId.kt $CORE/rid/RidMessage.kt $CORE/rid/RidTracker.kt \
+            $CORE/rid/Geo.kt $CORE/rid/Fusion.kt $CORE/rid/RidHistory.kt $CORE/rid/DjiDroneId.kt \
+            $CORE/sig/Signatures.kt $CORE/sig/DroneCatalog.kt $CORE/sig/ApBehaviour.kt \
+            $CORE/gnss/GnssWatch.kt \
+            tools/host-tests/ScanStateTest.kt -d /tmp/t_state
+          java -cp /tmp/t_state:$STDLIB ScanStateTestKt
+
+
+      - name: Front card tests (what the card under the map says)
+        working-directory: ${{ steps.root.outputs.dir }}
+        run: |
+          set -eo pipefail
+          CORE=app/src/main/java/com/drishti/lite/core
+          STDLIB=/tmp/kotlin/kotlinc/lib/kotlin-stdlib.jar
+          kotlinc -nowarn $CORE/Detector.kt $CORE/ScanSettings.kt $CORE/AlarmLevel.kt \
+            $CORE/ScanState.kt $CORE/df/DirectionFinder.kt $CORE/df/Triangulation.kt $CORE/Motion.kt $CORE/MapGeometry.kt $CORE/confirm/ThreatRegistry.kt $CORE/FrontCard.kt $CORE/ContactTrail.kt $CORE/DetectionEvent.kt $CORE/DetectionBus.kt \
+            $CORE/Correlate.kt $CORE/ScanSummary.kt \
+            $CORE/rid/OpenDroneId.kt $CORE/rid/RidMessage.kt $CORE/rid/RidTracker.kt \
+            $CORE/rid/Geo.kt $CORE/rid/Fusion.kt $CORE/rid/RidHistory.kt $CORE/rid/DjiDroneId.kt \
+            $CORE/sig/Signatures.kt $CORE/sig/DroneCatalog.kt $CORE/sig/ApBehaviour.kt \
+            $CORE/gnss/GnssWatch.kt \
+            tools/host-tests/FrontCardTest.kt -d /tmp/t_card
+          java -cp /tmp/t_card:$STDLIB FrontCardTestKt
+      - name: Banner gating tests (no warning without a drone)
+        working-directory: ${{ steps.root.outputs.dir }}
+        run: |
+          set -eo pipefail
+          CORE=app/src/main/java/com/drishti/lite/core
+          STDLIB=/tmp/kotlin/kotlinc/lib/kotlin-stdlib.jar
+          kotlinc -nowarn $CORE/Detector.kt $CORE/ScanSettings.kt $CORE/AlarmLevel.kt \
+            tools/host-tests/AlarmTest.kt -d /tmp/t_alarm
+          java -cp /tmp/t_alarm:$STDLIB AlarmTestKt
+
+      - name: GNSS interference tests
+        working-directory: ${{ steps.root.outputs.dir }}
+        run: |
+          set -eo pipefail
+          STDLIB=/tmp/kotlin/kotlinc/lib/kotlin-stdlib.jar
+          kotlinc -nowarn app/src/main/java/com/drishti/lite/core/gnss/GnssWatch.kt \
+            tools/host-tests/GnssTest.kt -d /tmp/t_gnss
+          java -cp /tmp/t_gnss:$STDLIB GnssTestKt
+
+      - name: Sweep-path tests (empty band, dropped segments, Raceband)
+        working-directory: ${{ steps.root.outputs.dir }}
+        run: |
+          set -eo pipefail
+          CORE=app/src/main/java/com/drishti/lite/core
+          STDLIB=/tmp/kotlin/kotlinc/lib/kotlin-stdlib.jar
+          kotlinc -nowarn $CORE/Detector.kt $CORE/ScanSettings.kt \
+            tools/desktop/src/SweepCsv.kt tools/desktop/src/Engine.kt tools/desktop/src/IqProcessor.kt \
+            tools/host-tests/SweepPathTest.kt -d /tmp/t_sweep
+          java -Xmx2g -cp /tmp/t_sweep:$STDLIB SweepPathTestKt
