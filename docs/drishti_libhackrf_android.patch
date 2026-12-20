@@ -1,0 +1,64 @@
+--- hackrf.c.orig	2026-11-30 11:27:50.414480938 +0530
++++ hackrf.c	2026-11-30 11:27:50.466528862 +0530
+@@ -516,6 +516,12 @@
+ 		return HACKRF_SUCCESS;
+ 	}
+ 
++#ifdef DISABLE_USB_DEVICE_DISCOVERY
++	/* DRISHTI LITE (Android): non-root apps cannot enumerate USB devices.
++	 * The device is opened later from an Android file descriptor via
++	 * hackrf_open_by_fd(). Must be set before libusb_init(). */
++	libusb_set_option(NULL, LIBUSB_OPTION_NO_DEVICE_DISCOVERY);
++#endif
+ 	libusb_error = libusb_init(&g_libusb_context);
+ 	if (libusb_error != 0) {
+ 		last_libusb_error = libusb_error;
+@@ -890,6 +896,30 @@
+ 	}
+ 
+ 	return hackrf_open_setup(usb_device, device);
++}
++
++/* DRISHTI LITE: open a HackRF from a file descriptor obtained through
++ * Android's UsbManager.openDevice(...).getFileDescriptor().
++ * The caller keeps ownership of the fd (libusb does not close it). */
++int ADDCALL hackrf_open_by_fd(int fd, hackrf_device** device)
++{
++	libusb_device_handle* usb_device = NULL;
++	int result;
++
++	if (device == NULL || fd < 0) {
++		return HACKRF_ERROR_INVALID_PARAM;
++	}
++	if (g_libusb_context == NULL) {
++		return HACKRF_ERROR_LIBUSB;
++	}
++
++	result = libusb_wrap_sys_device(g_libusb_context, (intptr_t) fd, &usb_device);
++	if (result != LIBUSB_SUCCESS || usb_device == NULL) {
++		last_libusb_error = result;
++		return HACKRF_ERROR_LIBUSB;
++	}
++
++	return hackrf_open_setup(usb_device, device);
+ }
+ 
+ int ADDCALL hackrf_device_list_open(
+--- hackrf.h.orig	2026-11-30 11:27:50.415829936 +0530
++++ hackrf.h	2026-11-30 11:27:50.467092759 +0530
+@@ -1254,6 +1254,15 @@
+  * @return @ref HACKRF_SUCCESS on success or variant of @ref hackrf_error
+  * @ingroup device
+  */
++/**
++ * Open a HackRF from an already-open USB file descriptor (Android).
++ * Added by DRISHTI LITE. Build libhackrf with DISABLE_USB_DEVICE_DISCOVERY.
++ * @param fd file descriptor from UsbDeviceConnection.getFileDescriptor()
++ * @param[out] device device handle
++ * @return @ref HACKRF_SUCCESS on success or @ref hackrf_error variant
++ */
++extern ADDAPI int ADDCALL hackrf_open_by_fd(int fd, hackrf_device** device);
++
+ extern ADDAPI int ADDCALL hackrf_close(hackrf_device* device);
+ 
+ /**
