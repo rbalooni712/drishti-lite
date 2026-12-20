@@ -1,0 +1,103 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- Phone must be able to act as a USB host (OTG) -->
+    <uses-feature android:name="android.hardware.usb.host" android:required="true" />
+    <uses-feature android:name="android.hardware.location.gps" android:required="false" />
+
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <!-- Normal (auto-granted) permission that satisfies Android 14's prerequisite
+         for a connectedDevice foreground service -->
+    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <!-- Remote ID: received with the phone's own radios, no SDR involved.
+         BLUETOOTH_SCAN is needed to scan from Android 12.
+
+         NOTE: neverForLocation was removed here. Android's own documentation
+         warns that the assertion causes the system to FILTER some beacons,
+         and Remote ID broadcasts are exactly that - BLE advertisements. An
+         app whose purpose is finding aircraft cannot afford a flag that
+         quietly removes some of them from the results. Fieldwatch, which
+         does detect them, declares this permission without the flag. -->
+    <uses-permission
+        android:name="android.permission.BLUETOOTH_SCAN"
+        tools:targetApi="31" />
+    <uses-permission
+        android:name="android.permission.BLUETOOTH"
+        android:maxSdkVersion="30" />
+    <uses-permission
+        android:name="android.permission.BLUETOOTH_ADMIN"
+        android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <!--
+      Required by WifiManager.startScan(). Without it startScan() simply
+      returns false, so no new scan is ever triggered and the results
+      callback never fires - which is why the app saw nothing while the
+      phone's own Wi-Fi list showed the drone. ACCESS_WIFI_STATE alone only
+      permits READING results; starting a scan is a separate permission.
+    -->
+    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- Wi-Fi beacon information elements, which carry Remote ID, need this
+         from Android 13. Below that the location permission covers it. -->
+    <!--
+         Also without neverForLocation, and for the same reason. The flag buys
+         nothing here in any case: NEARBY_WIFI_DEVICES does NOT replace the
+         location requirement for scan results. getScanResults() returns an
+         empty list without ACCESS_FINE_LOCATION granted AND location services
+         switched on, with or without this flag, on every current Android.
+    -->
+    <uses-permission
+        android:name="android.permission.NEARBY_WIFI_DEVICES"
+        tools:targetApi="33" />
+
+    <uses-permission android:name="android.permission.VIBRATE" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+
+    <application
+        android:allowBackup="false"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.DrishtiLite">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <!-- Plugging in the HackRF offers to open DRISHTI LITE (and grants USB permission) -->
+            <intent-filter>
+                <action android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED" />
+            </intent-filter>
+            <meta-data
+                android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED"
+                android:resource="@xml/device_filter" />
+        </activity>
+
+        <!-- Keeps scanning alive with the screen off while a HackRF is connected -->
+        <service
+            android:name=".core.ScanService"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice" />
+
+        <!-- Shares exported CSV logs and recordings -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.files"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
+    </application>
+</manifest>
