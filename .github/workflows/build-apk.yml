@@ -59,6 +59,17 @@ jobs:
             "ndk;27.0.12077973" \
             "cmake;3.22.1"
 
+      # Colour FPV video. kepyur is GPL-2.0 and is not committed to this repo,
+      # so it is fetched here; without this step CMake prints "colour video
+      # DISABLED" and colour_video.cpp builds as a stub (the app still works,
+      # the picture is monochrome).
+      - name: Fetch the colour video decoder (kepyur, GPL-2.0)
+        working-directory: ${{ steps.root.outputs.dir }}
+        run: |
+          set -eo pipefail
+          chmod +x app/src/main/cpp/fetch-kepyur.sh
+          ./app/src/main/cpp/fetch-kepyur.sh
+
       - name: Build debug APK
         working-directory: ${{ steps.root.outputs.dir }}
         run: |
@@ -334,6 +345,24 @@ jobs:
             -Iapp/src/main/cpp \
             -o /tmp/test_video tools/host-tests/test_video.cpp app/src/main/cpp/video_demod.cpp
           /tmp/test_video
+
+      # End to end: a colour television signal is synthesised from the
+      # standards, FM modulated to int8 IQ as a HackRF delivers it, and pushed
+      # through ColourVideo. Checks pictures come out at the right size, the
+      # standard is identified, and colour is actually decoded rather than
+      # claimed. Needs the GPL decoder, so it fetches it first.
+      - name: Colour video tests (kepyur integration, NTSC and PAL)
+        working-directory: ${{ steps.root.outputs.dir }}
+        run: |
+          set -eo pipefail
+          chmod +x app/src/main/cpp/fetch-kepyur.sh
+          ./app/src/main/cpp/fetch-kepyur.sh
+          KP=app/src/main/cpp/third_party/kepyur/native/dsp
+          g++ -std=c++20 -O2 -pthread -Wall -Wextra -Werror \
+            -DDRISHTI_WITH_KEPYUR -Iapp/src/main/cpp -I"$KP" \
+            -o /tmp/test_colour_video tools/host-tests/test_colour_video.cpp \
+            app/src/main/cpp/colour_video.cpp $KP/*.cpp
+          /tmp/test_colour_video
 
       - name: RC dwell tests (packet-period detection from raw IQ)
         working-directory: ${{ steps.root.outputs.dir }}
