@@ -1,0 +1,7 @@
+# Fetched by app/src/main/cpp/fetch-kepyur.sh, never committed.
+#
+# kepyur is GPL-2.0. Keeping it out of this repository keeps the dependency
+# explicit and the licence boundary visible: the source is pulled at build time
+# from gilankpam/kepyur at a pinned commit, and a build that links it is a
+# combined work under GPL-2.0.
+app/src/main/cpp/third_party/kepyur/
