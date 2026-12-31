@@ -15,6 +15,7 @@
 #include <thread>
 
 #include "hackrf.h"
+#include "colour_video.h"
 #include "sweep_processor.h"
 #include "video_demod.h"
 
@@ -27,6 +28,7 @@ enum EngineError {
     kErrFile = -2003,
     kErrBadRange = -2004,
     kErrBadFile = -2005,
+    kErrNoColour = -2006,
 };
 
 struct EngineStats {
@@ -80,6 +82,38 @@ public:
      * and 8 MHz is enough for an analog FPV carrier.
      */
     int startVideo(uint64_t freqHz, uint32_t sampleRateHz, int lnaGain, int vgaGain);
+
+    /**
+     * Fixed-tune receive in colour, for watching an analog FPV channel.
+     *
+     * Same capture mode as startVideo, but the IQ goes to the kepyur-backed
+     * ColourVideo instead of the monochrome VideoDemod, and the sample rate is
+     * fixed at 20 Msps because that is the only rate kepyur's front end takes.
+     *
+     * 20 Msps is 40 MB/s, which is the whole of a phone's USB 2 port. That is
+     * the trade this mode makes and why it is separate: colour means this radio
+     * cannot sweep at the same time, and on a one-radio setup it means
+     * detection pauses for as long as the picture is up. Returns kErrNoColour
+     * when the build has no decoder compiled in.
+     */
+    int startColourVideo(uint64_t freqHz, int lnaGain, int vgaGain, const ColourVideoOpts& opts);
+
+    /** True while the colour decoder is the one being fed. */
+    bool colourVideoRunning() const { return colourMode_.load(std::memory_order_relaxed); }
+
+    /**
+     * Copy the newest colour picture out as RGBA. Returns false when nothing
+     * has arrived since lastSeq, so the caller keeps its existing bitmap.
+     */
+    bool colourVideoFrame(uint8_t* out, size_t capacity, uint64_t* lastSeq, int* width, int* height);
+
+    ColourVideoStats colourVideoStats() const { return colourVideo_.stats(); }
+
+    /** Carrier offset: automatic tracking, or a hand-set value for fine tuning. */
+    void setColourShift(double shiftHz, bool autoMode) { colourVideo_.setShift(shiftHz, autoMode); }
+
+    /** Comb filter and smooth lines; both take effect within a line. */
+    void setColourPicture(bool comb, bool smoothLines) { colourVideo_.setPicture(comb, smoothLines); }
 
     /** Copy the latest picture out. Returns false if none is ready. */
     bool videoFrame(uint8_t* out, int capacity);
@@ -137,6 +171,11 @@ private:
     std::vector<uint8_t> videoOut_;
     std::vector<float> videoWork_;
     std::atomic<bool> videoMode_{false};
+
+    // Colour video. The decoder owns its own threads and framebuffer; this
+    // engine only feeds it raw IQ from the USB thread and reads frames out.
+    ColourVideo colourVideo_;
+    std::atomic<bool> colourMode_{false};
 
     // Raw IQ capture for the RC dwell. captureBuf_ is written only on the USB
     // thread while captureMode_ is set; takeCapture() swaps it out under

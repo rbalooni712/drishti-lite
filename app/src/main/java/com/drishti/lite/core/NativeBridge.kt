@@ -90,6 +90,66 @@ object NativeBridge {
     external fun nativeVideoWidth(): Int
     external fun nativeVideoHeight(): Int
 
+    // ---- colour FPV video (kepyur decoder) --------------------------------
+    //
+    // The monochrome path above decodes luminance only. Colour rides a
+    // 3.58 MHz (NTSC) or 4.43 MHz (PAL) subcarrier and needs its own
+    // demodulator locked to the burst; app/src/main/cpp/colour_video.cpp wraps
+    // gilankpam/kepyur for that.
+    //
+    // It is a separate capture mode because it must run at 20 Msps, which is
+    // 40 MB/s - the whole of a phone's USB 2 port. The radio decoding colour
+    // cannot sweep at the same time, so on a one-radio setup detection pauses
+    // while the picture is up. Pictures are 720x484 (NTSC) or 720x576 (PAL).
+
+    /** False when the build has no decoder compiled in; colour then cannot start. */
+    external fun nativeColourAvailable(): Boolean
+
+    /** Largest picture the decoder emits, for sizing the frame buffer once. */
+    external fun nativeColourMaxWidth(): Int
+    external fun nativeColourMaxHeight(): Int
+
+    /** The only sample rate kepyur's front end accepts. */
+    external fun nativeColourRateHz(): Int
+
+    /** [stdForce]: 0 auto, 1 NTSC, 2 PAL. */
+    external fun nativeStartColourVideo(
+        dev: Int,
+        freqHz: Long,
+        lnaGain: Int,
+        vgaGain: Int,
+        stdForce: Int,
+        colour: Boolean,
+        comb: Boolean,
+        smoothLines: Boolean,
+    ): Int
+
+    /**
+     * Copy the newest picture into [buffer], which must be a direct
+     * ByteBuffer of at least maxWidth*maxHeight*4 bytes.
+     *
+     * [seqInOut] carries the caller's last frame sequence in slot 0; on a new
+     * frame it is updated and the height is written to slot 1. Returns the
+     * width, or -1 when nothing has arrived since - so an unchanged picture
+     * costs no copy and the caller keeps its bitmap.
+     */
+    external fun nativeColourFrame(dev: Int, buffer: java.nio.ByteBuffer, seqInOut: LongArray): Int
+
+    /**
+     * out: frames, locked, colour, standard, lockFraction x1000, lineUs x1000,
+     * syncSnr x100, shiftHz, rmsCounts x100, clipFraction x1e6, width, height,
+     * droppedSamples. [COLOUR_STAT_FIELDS] long.
+     */
+    external fun nativeColourStats(dev: Int, out: LongArray)
+
+    const val COLOUR_STAT_FIELDS = 13
+
+    /** Carrier offset: [autoMode] tracks it from the signal, else [shiftHz] is used as given. */
+    external fun nativeSetColourShift(dev: Int, shiftHz: Double, autoMode: Boolean)
+
+    /** Comb filter and smooth lines; both take effect within a line, no restart. */
+    external fun nativeSetColourPicture(dev: Int, comb: Boolean, smoothLines: Boolean)
+
     /** Pure lookup, the same for every radio. */
     external fun nativeErrorName(code: Int): String
 

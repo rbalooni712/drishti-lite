@@ -1119,6 +1119,52 @@ object ScanController {
         return null
     }
 
+    /**
+     * Watch a contact's video channel in colour.
+     *
+     * Colour needs 20 Msps, which is the whole of a phone's USB 2 port, so the
+     * radio decoding it cannot sweep. With two radios that costs nothing: the
+     * other one keeps the band covered. With one it means detection stops for
+     * as long as the picture is up - which [watchVideo] refuses to do, but this
+     * allows, because seeing what the aircraft is looking at is sometimes worth
+     * more than the next thirty seconds of sweeping. The operator is told
+     * plainly, and [stopVideo] puts the radio back.
+     *
+     * Returns a reason string when it will not start, or null on success.
+     */
+    fun watchVideoColour(
+        channelMHz: Double,
+        opts: VideoWatch.ColourOpts = VideoWatch.ColourOpts(),
+    ): String? {
+        if (radios.isEmpty()) {
+            val why = "No HackRF connected."
+            msg(why)
+            return why
+        }
+        val band = if (channelMHz >= 5000) Band.B58 else Band.B24
+        // With two radios, take the one NOT covering this band so the aircraft's
+        // own band keeps being swept. With one, there is no choice.
+        val pick = radios.firstOrNull { it.band != band } ?: radios.last()
+        val err = videoWatch.startColour(pick.dev, channelMHz, _settings.value.lnaGain, vgaNow, opts)
+        if (err != null) {
+            msg(err)
+            return err
+        }
+        msg(
+            if (radios.size >= 2) {
+                "Colour feed on %.1f MHz, radio ${pick.dev}. The other radio keeps sweeping."
+                    .format(Locale.US, channelMHz)
+            } else {
+                "Colour feed on %.1f MHz. DETECTION PAUSED - only radio is on video. Close the feed to resume."
+                    .format(Locale.US, channelMHz)
+            },
+        )
+        return null
+    }
+
+    /** True when watching would stop detection, so the UI can warn before it does. */
+    val videoPausesDetection: Boolean get() = radios.size < 2
+
     /** Stop watching and put that radio back on its band. */
     fun stopVideo() {
         val wasOn = videoWatch.state.value.active
@@ -1126,7 +1172,10 @@ object ScanController {
         if (!wasOn) return
         val s = _settings.value
         for (r in radios) tuneRadio(r, s)
-        msg("Video stopped - both radios sweeping again.")
+        msg(
+            if (radios.size >= 2) "Video stopped - both radios sweeping again."
+            else "Video stopped - detection resumed.",
+        )
     }
 
     fun exportTracks(): List<File> {
@@ -1970,7 +2019,13 @@ object ScanController {
                             // the operator has been calling "hanging": the
                             // screen holds its last frame because the radio
                             // stopped delivering, and nothing on it said so.
-                            radioStalled = if (mode != Mode.IDLE && sps <= 0f) {
+                            // Not while a radio is decoding video: fixed-tune
+                            // capture completes no sweeps by design, so sps is
+                            // legitimately zero and the stall warning would be
+                            // a false alarm for as long as the picture is up.
+                            radioStalled = if (mode != Mode.IDLE && sps <= 0f &&
+                                !videoWatch.state.value.active
+                            ) {
                                 if (stalledSince == 0L) stalledSince = t
                                 if (t - stalledSince > 3_000L) {
                                     // The USB rate is the discriminator, so it

@@ -627,6 +627,7 @@ private fun DetectionPopup(st: ScanState) {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(p.detail, color = DColors.Text, fontSize = 13.sp)
                 p.threatId?.let { id -> st.motion[id] }?.let { MotionLines(it, 15.sp) }
+                ViewFeedAction(st, p)
             }
         },
         confirmButton = {

@@ -158,6 +158,8 @@ int Engine::startVideo(uint64_t freqHz, uint32_t sampleRateHz, int lnaGain, int 
     videoLastI_ = 0.0f;
     videoLastQ_ = 0.0f;
     captureMode_ = false;
+    colourMode_ = false;
+    colourVideo_.stop();
     videoFrames_ = 0;
     videoLocked_ = false;
     videoLineUs_ = 0.0;
@@ -172,6 +174,66 @@ int Engine::startVideo(uint64_t freqHz, uint32_t sampleRateHz, int lnaGain, int 
     }
     streaming_ = true;
     return HACKRF_SUCCESS;
+}
+
+int Engine::startColourVideo(uint64_t freqHz, int lnaGain, int vgaGain,
+                             const ColourVideoOpts& opts) {
+    if (!ColourVideo::available()) return kErrNoColour;
+
+    std::lock_guard<std::mutex> lock(ctrlMtx_);
+    if (dev_ == nullptr) return kErrNotOpen;
+    stopReplayLocked();
+    if (streaming_) {
+        hackrf_stop_rx(dev_);
+        streaming_ = false;
+    }
+    if (freqHz < 1000000ULL || freqHz > 7250000000ULL) return kErrBadRange;
+
+    const uint32_t rate = ColourVideo::kRequiredRateHz;
+    lnaGain_ = clampLna(lnaGain);
+    vgaGain_ = clampVga(vgaGain);
+    bytes_ = 0;
+
+    int r = hackrf_set_sample_rate_manual(dev_, rate, 1);
+    if (r != HACKRF_SUCCESS) return r;
+    // As in startVideo: the baseband filter has to pass the whole FM carrier,
+    // which is far wider than the video bandwidth itself.
+    r = hackrf_set_baseband_filter_bandwidth(dev_, rate);
+    if (r != HACKRF_SUCCESS) return r;
+    r = hackrf_set_vga_gain(dev_, vgaGain_);
+    r |= hackrf_set_lna_gain(dev_, lnaGain_);
+    if (r != HACKRF_SUCCESS) return HACKRF_ERROR_INVALID_PARAM;
+    // RECEIVE ONLY, and the internal amplifier stays off: an external LNA is
+    // used instead and two in series would overload the receiver.
+    hackrf_set_amp_enable(dev_, 0);
+    r = hackrf_set_freq(dev_, freqHz);
+    if (r != HACKRF_SUCCESS) return r;
+
+    // Leave the monochrome path idle while colour owns the stream.
+    videoMode_ = false;
+    captureMode_ = false;
+    videoFrames_ = 0;
+    videoLocked_ = false;
+    videoLineUs_ = 0.0;
+
+    if (!colourVideo_.start(static_cast<double>(rate), opts)) return kErrNoColour;
+    colourMode_ = true;
+
+    lastRxMs_.store(0, std::memory_order_relaxed);
+    startedMs_.store(nowMs(), std::memory_order_relaxed);
+    r = hackrf_start_rx(dev_, &Engine::rxCallback, this);
+    if (r != HACKRF_SUCCESS) {
+        colourMode_ = false;
+        colourVideo_.stop();
+        return r;
+    }
+    streaming_ = true;
+    return HACKRF_SUCCESS;
+}
+
+bool Engine::colourVideoFrame(uint8_t* out, size_t capacity, uint64_t* lastSeq,
+                              int* width, int* height) {
+    return colourVideo_.frame(out, capacity, lastSeq, width, height);
 }
 
 /**
@@ -219,6 +281,8 @@ int Engine::startCapture(uint64_t freqHz, uint32_t sampleRateHz, uint32_t sample
     if (r != HACKRF_SUCCESS) return r;
 
     videoMode_ = false;
+    colourMode_ = false;
+    colourVideo_.stop();
     captureBuf_.assign(static_cast<size_t>(samples) * 2, 0);
     captureWant_ = static_cast<int>(samples);
     // ~3 ms of settling after the retune.
@@ -303,6 +367,8 @@ int Engine::startSweep(int fMinMHz, int fMaxMHz, int lnaGain, int vgaGain, bool 
     if (fMinMHz < 1 || fMaxMHz > 7250 || fMaxMHz <= fMinMHz) return kErrBadRange;
 
     videoMode_ = false;
+    colourMode_ = false;
+    colourVideo_.stop();
     captureMode_ = false;
     const uint32_t fMax = proc_.configure(static_cast<uint32_t>(fMinMHz), static_cast<uint32_t>(fMaxMHz), fftsPerBlock);
     lnaGain_ = clampLna(lnaGain);
@@ -350,6 +416,10 @@ int Engine::stop() {
         streaming_ = false;
         hackrf_set_antenna_enable(dev_, 0);
     }
+    // Release the decoder's threads and its 6 MB of rings. Done after the USB
+    // stream is down, so feedIq cannot be running as it goes.
+    colourMode_ = false;
+    colourVideo_.stop();
     return r;
 }
 
@@ -425,6 +495,13 @@ void Engine::handleTransfer(const uint8_t* buf, int len) {
             std::memcpy(captureBuf_.data() + static_cast<size_t>(fill) * 2, buf + off, static_cast<size_t>(take));
             captureFill_.store(fill + take / 2, std::memory_order_release);
         }
+        return;
+    }
+    if (colourMode_.load(std::memory_order_relaxed)) {
+        bytes_.fetch_add(static_cast<uint64_t>(len), std::memory_order_relaxed);
+        // feedIq converts and queues; the decode work happens on ColourVideo's
+        // own threads so this USB callback is not held up by it.
+        colourVideo_.feedIq(reinterpret_cast<const int8_t*>(buf), len);
         return;
     }
     if (videoMode_.load(std::memory_order_relaxed)) {
@@ -568,6 +645,7 @@ std::string Engine::errorName(int code) {
         case kErrFile: return "Cannot open file";
         case kErrBadRange: return "Invalid frequency range";
         case kErrBadFile: return "Not a DRISHTI recording";
+        case kErrNoColour: return "This build has no colour video decoder";
         default: return hackrf_error_name(static_cast<hackrf_error>(code));
     }
 }
