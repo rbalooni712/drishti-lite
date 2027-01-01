@@ -250,9 +250,16 @@ jobs:
           # cannot fall out of step with the directory it describes.
           ENGINE_SRCS=$(ls $CPP/*.cpp | grep -v native-lib)
           echo "engine sources: $ENGINE_SRCS"
+          # C++20, matching CMakeLists. The colour work set CXX_STANDARD 20 on
+          # the whole drishti target - engine.cpp, sweep_processor.cpp,
+          # droneid.cpp and the rest, not just the kepyur wrapper - because
+          # kepyur needs it. These steps stayed on C++17, so every C++ test in
+          # this job was validating a different translation of the detection
+          # code than the APK ships, under -O3 -ffast-math. Same standard here
+          # or the tests are not testing the build.
           gcc -std=c11 -O2 -I$CPP/third_party/libhackrf -I$CPP/third_party/libusb/libusb \
             -c tools/host-tests/hackrf_stub.c -o /tmp/hackrf_stub.o
-          g++ -std=c++17 -O2 -Wall -Wextra -Werror \
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror \
             -I$CPP -I$CPP/third_party/libhackrf -I$CPP/third_party/libusb/libusb \
             -o /tmp/test_engine tools/host-tests/test_engine.cpp \
             $ENGINE_SRCS /tmp/hackrf_stub.o -lpthread
@@ -341,7 +348,7 @@ jobs:
         working-directory: ${{ steps.root.outputs.dir }}
         run: |
           set -eo pipefail
-          g++ -std=c++17 -O2 -Wall -Wextra -Werror \
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror \
             -Iapp/src/main/cpp \
             -o /tmp/test_video tools/host-tests/test_video.cpp app/src/main/cpp/video_demod.cpp
           /tmp/test_video
@@ -364,11 +371,25 @@ jobs:
             app/src/main/cpp/colour_video.cpp $KP/*.cpp
           /tmp/test_colour_video
 
+      # The colour feed is double-buffered so the UI never draws a frame that
+      # is being written, and the staging buffer's limit has to return to
+      # capacity or an NTSC -> PAL switch cannot fill. Both are pure
+      # bookkeeping and both were wrong in the first cut, so both are checked
+      # here rather than by looking at a phone and wondering why it tore.
+      - name: Colour frame tests (double buffering, standard change)
+        working-directory: ${{ steps.root.outputs.dir }}
+        run: |
+          set -eo pipefail
+          CORE=app/src/main/java/com/drishti/lite/core
+          STDLIB=/tmp/kotlin/kotlinc/lib/kotlin-stdlib.jar
+          kotlinc -nowarn $CORE/FrameSlots.kt tools/host-tests/ColourFrameTest.kt -d /tmp/t_cf
+          java -cp /tmp/t_cf:$STDLIB ColourFrameTestKt
+
       - name: RC dwell tests (packet-period detection from raw IQ)
         working-directory: ${{ steps.root.outputs.dir }}
         run: |
           set -eo pipefail
-          g++ -std=c++17 -O2 -Wall -Wextra -Werror \
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror \
             -Iapp/src/main/cpp \
             -o /tmp/test_rc_dwell tools/host-tests/test_rc_dwell.cpp app/src/main/cpp/rc_dwell.cpp
           /tmp/test_rc_dwell
@@ -407,7 +428,7 @@ jobs:
         working-directory: ${{ steps.root.outputs.dir }}
         run: |
           set -eo pipefail
-          g++ -std=c++17 -O2 -Wall -Wextra -Werror \
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror \
             -Iapp/src/main/cpp \
             -o /tmp/test_droneid tools/host-tests/test_droneid.cpp app/src/main/cpp/droneid.cpp
           /tmp/test_droneid tools/host-tests/droneid-vectors
@@ -453,7 +474,7 @@ jobs:
         working-directory: ${{ steps.root.outputs.dir }}
         run: |
           set -eo pipefail
-          g++ -std=c++17 -O2 -Wall -Wextra -Werror -Iapp/src/main/cpp \
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -Iapp/src/main/cpp \
             -o /tmp/test_wideband tools/host-tests/test_wideband.cpp app/src/main/cpp/wideband.cpp
           /tmp/test_wideband
 
