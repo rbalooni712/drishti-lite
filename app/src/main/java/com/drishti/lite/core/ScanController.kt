@@ -1122,13 +1122,18 @@ object ScanController {
     /**
      * Watch a contact's video channel in colour.
      *
-     * Colour needs 20 Msps, which is the whole of a phone's USB 2 port, so the
-     * radio decoding it cannot sweep. With two radios that costs nothing: the
-     * other one keeps the band covered. With one it means detection stops for
-     * as long as the picture is up - which [watchVideo] refuses to do, but this
-     * allows, because seeing what the aircraft is looking at is sometimes worth
-     * more than the next thirty seconds of sweeping. The operator is told
-     * plainly, and [stopVideo] puts the radio back.
+     * Colour needs 20 Msps, which is 40 MB/s - the whole of a phone's USB 2
+     * port. So the radio decoding it cannot sweep, and a second radio cannot
+     * have the bandwidth it needs either: the mono path runs at 8 Msps
+     * (16 MB/s) precisely so that it CAN sit alongside a sweep, and colour has
+     * no such headroom. Two radios therefore means degraded detection, not
+     * unaffected detection, and one radio means none at all.
+     *
+     * [watchVideo] refuses the one-radio case outright. This allows it, because
+     * seeing what the aircraft is looking at is sometimes worth more than the
+     * next thirty seconds of sweeping - but it is the operator's call to make
+     * knowingly, so both cases are stated plainly before and after. [stopVideo]
+     * puts the radio back.
      *
      * Returns a reason string when it will not start, or null on success.
      */
@@ -1152,28 +1157,53 @@ object ScanController {
         }
         msg(
             if (radios.size >= 2) {
-                "Colour feed on %.1f MHz, radio ${pick.dev}. The other radio keeps sweeping."
+                // Not "the other radio keeps sweeping": at 20 Msps this feed is
+                // taking the whole USB port, so the other radio is being
+                // starved. It may keep up, badly, or stop completing sweeps
+                // altogether - the stall banner reports which.
+                val starved = radios.firstOrNull { it.dev != pick.dev }
+                ("Colour feed on %.1f MHz, radio ${pick.dev}. DETECTION DEGRADED - " +
+                    "the feed takes the whole USB port and is starving " +
+                    (starved?.let { "radio ${it.dev} (${it.band.label})" } ?: "the sweep") +
+                    ". Close the feed to restore it.")
                     .format(Locale.US, channelMHz)
             } else {
-                "Colour feed on %.1f MHz. DETECTION PAUSED - only radio is on video. Close the feed to resume."
+                "Colour feed on %.1f MHz. DETECTION STOPPED - only radio is on video. Close the feed to resume."
                     .format(Locale.US, channelMHz)
             },
         )
         return null
     }
 
-    /** True when watching would stop detection, so the UI can warn before it does. */
+    /**
+     * True when a colour feed would stop detection outright rather than merely
+     * degrade it, so the UI can warn before it happens.
+     *
+     * Note that false does NOT mean "no effect": with two radios a 20 Msps feed
+     * still starves the other radio's sweep. It only means something is left
+     * trying to cover the band.
+     */
     val videoPausesDetection: Boolean get() = radios.size < 2
 
     /** Stop watching and put that radio back on its band. */
     fun stopVideo() {
+        // Read before stop(), which clears it.
+        val wasDev = videoWatch.busyDev
         val wasOn = videoWatch.state.value.active
         videoWatch.stop()
         if (!wasOn) return
         val s = _settings.value
-        for (r in radios) tuneRadio(r, s)
+        // Only the radio that was actually on video. Re-tuning every radio
+        // clears bins and the peak-hold history of one that never stopped
+        // sweeping, and pushes its next confirming look out by FIRST_DWELL_MS.
+        // Peak-hold is what lifts an intermittent hopping contact out of the
+        // floor, so throwing it away is a real loss of detection - and it was
+        // being paid on every feed close, which is now one tap from any drone
+        // alert rather than the rare two-radio action it used to be.
+        val back = radios.firstOrNull { it.dev == wasDev }
+        if (back != null) tuneRadio(back, s) else for (r in radios) tuneRadio(r, s)
         msg(
-            if (radios.size >= 2) "Video stopped - both radios sweeping again."
+            if (radios.size >= 2) "Video stopped - radio $wasDev is sweeping again."
             else "Video stopped - detection resumed.",
         )
     }
@@ -1991,6 +2021,15 @@ object ScanController {
                     // in a combined figure.
                     var mbps = 0f
                     var sps = 0f
+                    // The same two figures over the radios that are SUPPOSED to
+                    // be sweeping, i.e. excluding one that is decoding video.
+                    // A fixed-tune radio completes no sweeps by design while
+                    // pushing 40 MB/s, so leaving it in the totals both hides a
+                    // real stall on the other radio and invents one of its own.
+                    var sweepMbps = 0f
+                    var sweepSps = 0f
+                    var sweepingRadios = 0
+                    val onVideoDev = videoWatch.busyDev
                     for (radio in radios) {
                         NativeBridge.nativeGetStats(radio.dev, radio.stats)
                         radio.mbPerSec =
@@ -2001,6 +2040,11 @@ object ScanController {
                         radio.lastSweeps = radio.stats[1]
                         mbps += radio.mbPerSec
                         sps += radio.sweepsPerSec
+                        if (radio.dev != onVideoDev) {
+                            sweepMbps += radio.mbPerSec
+                            sweepSps += radio.sweepsPerSec
+                            sweepingRadios++
+                        }
                         recoverRadio(radio, t)
                     }
                     stats[6] = if (radios.isEmpty()) 0L else radios[0].stats[6]
@@ -2019,12 +2063,15 @@ object ScanController {
                             // the operator has been calling "hanging": the
                             // screen holds its last frame because the radio
                             // stopped delivering, and nothing on it said so.
-                            // Not while a radio is decoding video: fixed-tune
-                            // capture completes no sweeps by design, so sps is
-                            // legitimately zero and the stall warning would be
-                            // a false alarm for as long as the picture is up.
-                            radioStalled = if (mode != Mode.IDLE && sps <= 0f &&
-                                !videoWatch.state.value.active
+                            // Judged on the sweeping radios alone. When the
+                            // only radio is on video there is nothing left to
+                            // stall, so sweepingRadios is 0 and the warning is
+                            // correctly silent; when a second radio is meant to
+                            // be covering the band, its stall is reported even
+                            // though a picture is up - which is exactly the case
+                            // a single global video flag used to hide.
+                            radioStalled = if (mode != Mode.IDLE && sweepingRadios > 0 &&
+                                sweepSps <= 0f
                             ) {
                                 if (stalledSince == 0L) stalledSince = t
                                 if (t - stalledSince > 3_000L) {
@@ -2033,9 +2080,22 @@ object ScanController {
                                     // still arriving means the link is alive
                                     // and sweeps are failing to COMPLETE;
                                     // zero means the radio has gone quiet.
-                                    if (mbps > 0.05f) {
+                                    if (onVideoDev >= 0 && videoWatch.state.value.colourMode) {
+                                        // A colour feed is 20 Msps, 40 MB/s, which
+                                        // is the whole of a USB 2 port. The sweep
+                                        // stopping while it is up is the expected
+                                        // consequence, not a hardware fault, so it
+                                        // names the cause it can actually act on.
+                                        // A mono feed leaves room, so a stall
+                                        // alongside one is a real fault and falls
+                                        // through to the USB-power messages below.
+                                        "Sweep stopped while the colour feed is open. The feed " +
+                                            "takes 40 MB/s, which is the whole USB port, so the " +
+                                            "other radio is being starved. Close the feed to get " +
+                                            "detection back."
+                                    } else if (sweepMbps > 0.05f) {
                                         "USB alive at %.1f MB/s but no sweep is completing. "
-                                            .format(Locale.US, mbps) +
+                                            .format(Locale.US, sweepMbps) +
                                             "Blocks are being dropped before a band pass finishes - " +
                                             "usually marginal USB power. Try a powered OTG hub."
                                     } else {
@@ -2117,6 +2177,31 @@ object ScanController {
      */
     private fun recoverRadio(radio: Radio, nowElapsed: Long) {
         if (_state.value.mode == Mode.IDLE) {
+            radio.deadSince = 0L
+            radio.recoverTries = 0
+            return
+        }
+        // The radio decoding video is never restarted: tuneRadio would put it
+        // back on the sweep and the picture would die under the operator. It
+        // survives today only incidentally, because both video branches in
+        // handleTransfer still count their bytes, so mbPerSec looks healthy.
+        if (radio.dev == videoWatch.busyDev) {
+            radio.deadSince = 0L
+            radio.recoverTries = 0
+            return
+        }
+        // A COLOUR feed takes 40 MB/s, the whole USB port, so the OTHER radio
+        // is starved by design. Restarting it cannot give bandwidth back; all
+        // that does is clear bins and the peak-hold history - which is what
+        // catches frequency-hopping contacts - and push the next confirming
+        // look out by FIRST_DWELL_MS, four times over, before declaring
+        // hardware failure that is not there. The stall banner reports the
+        // starvation instead, and closing the feed re-arms recovery.
+        //
+        // A MONOCHROME feed is 8 Msps, 16 MB/s, chosen precisely so a sweep
+        // fits beside it. A silent radio there is a real fault, so recovery
+        // runs as normal - which is the whole point of the mono option.
+        if (videoWatch.busyDev >= 0 && videoWatch.state.value.colourMode) {
             radio.deadSince = 0L
             radio.recoverTries = 0
             return

@@ -13,15 +13,20 @@ import kotlinx.coroutines.launch
  * Watch an analog FPV video channel on one radio while the other keeps
  * sweeping.
  *
- * Requires two HackRFs. With one, tuning away to look at a picture means no
- * detection at all for as long as you look, which is the wrong trade for a
- * detection system - so this refuses to start rather than silently blinding
- * the sweep.
+ * [start] - the monochrome path - requires two HackRFs. With one, tuning away
+ * to look at a picture means no detection at all for as long as you look,
+ * which is the wrong trade for a detection system, so it refuses to start
+ * rather than silently blinding the sweep.
  *
- * Sample rate is 8 Msps by default, not 20. Fixed-tune capture has no retune
- * gaps, so 20 Msps is a solid 40 MB/s, and the other radio's sweep needs
- * roughly 6.5 MB/s of the same USB 2 port. 8 Msps is 16 MB/s, which fits with
- * room to spare, and 8 MHz is enough for an analog FPV carrier.
+ * Its sample rate is 8 Msps, not 20. Fixed-tune capture has no retune gaps, so
+ * 20 Msps is a solid 40 MB/s, and the other radio's sweep needs roughly
+ * 6.5 MB/s of the same USB 2 port. 8 Msps is 16 MB/s, which fits with room to
+ * spare, and 8 MHz is enough for an analog FPV carrier.
+ *
+ * [startColour] has no such room: kepyur takes 20 Msps or nothing, so a colour
+ * feed spends the entire port. It runs with one radio or two, but in both
+ * cases detection pays - outright with one, by starvation with two. Whether
+ * that trade is allowed is ScanController's decision, not this class's.
  */
 class VideoWatch(private val scope: CoroutineScope) {
 
@@ -31,8 +36,6 @@ class VideoWatch(private val scope: CoroutineScope) {
         val locked: Boolean = false,
         val frames: Int = 0,
         val lineUs: Double = 0.0,
-        /** Luminance, width*height, or null before the first frame. */
-        val pixels: ByteArray? = null,
         val width: Int = 0,
         val height: Int = 0,
         val note: String? = null,
@@ -40,11 +43,22 @@ class VideoWatch(private val scope: CoroutineScope) {
         /** True when the kepyur decoder is running instead of the mono one. */
         val colourMode: Boolean = false,
         /**
-         * RGBA, width*height*4, written in place by the decoder. The same
-         * buffer every frame: read it only while [frames] is the value that
-         * came with it, and rewind before use.
+         * The newest complete picture, already converted, or null before the
+         * first frame. Both modes publish this: colour from the decoder's RGBA,
+         * monochrome from expanded luminance.
+         *
+         * Both used to hand the UI a raw buffer to convert itself - the RGBA
+         * one for colour, a luminance ByteArray for mono. That put a native
+         * write on the poll thread and the pixel work on the Compose thread
+         * over one shared buffer with nothing between them, so a drawn frame
+         * could be the top of one picture and the bottom of the next. The
+         * conversion now happens on the poll thread, into one of two
+         * alternating bitmaps, and only a finished one is published - so this
+         * may be drawn as it is.
          */
-        val rgba: java.nio.ByteBuffer? = null,
+        val picture: android.graphics.Bitmap? = null,
+        /** Bumped on every new [picture]; key the draw wrapper on it. */
+        val pictureSeq: Long = 0,
         /** The decoder is recovering colour, not just luminance. */
         val colour: Boolean = false,
         /** 1 NTSC, 2 PAL, 0 not yet decided. */
@@ -69,8 +83,9 @@ class VideoWatch(private val scope: CoroutineScope) {
                 else -> null
             }
 
-        // ByteArray in a data class needs these or equality is by reference,
-        // which would make every poll look like a change to StateFlow.
+        // Hand-written: the picture is compared by identity, not contents, and
+        // a generated equals over a Bitmap reference would make every poll look
+        // like a change to StateFlow.
         override fun equals(other: Any?): Boolean {
             if (this === other) return true
             if (other !is State) return false
@@ -85,14 +100,33 @@ class VideoWatch(private val scope: CoroutineScope) {
                 standard == other.standard && lockFraction == other.lockFraction &&
                 snr == other.snr && shiftHz == other.shiftHz &&
                 rms == other.rms && clipFraction == other.clipFraction &&
-                dropped == other.dropped
+                dropped == other.dropped &&
+                // Identity, not contents: the bitmap is swapped for a different
+                // object on every frame, and pictureSeq moves with it.
+                pictureSeq == other.pictureSeq && picture === other.picture
         }
 
+        // Kept in step with equals: every field compared above is folded in
+        // here, or two states that differ would be able to share a hash.
         override fun hashCode(): Int {
             var h = active.hashCode()
             h = 31 * h + channelMHz.hashCode()
             h = 31 * h + frames
             h = 31 * h + locked.hashCode()
+            h = 31 * h + lineUs.hashCode()
+            h = 31 * h + (note?.hashCode() ?: 0)
+            h = 31 * h + width
+            h = 31 * h + height
+            h = 31 * h + colourMode.hashCode()
+            h = 31 * h + colour.hashCode()
+            h = 31 * h + standard
+            h = 31 * h + lockFraction.hashCode()
+            h = 31 * h + snr.hashCode()
+            h = 31 * h + shiftHz.hashCode()
+            h = 31 * h + rms.hashCode()
+            h = 31 * h + clipFraction.hashCode()
+            h = 31 * h + dropped.hashCode()
+            h = 31 * h + pictureSeq.hashCode()
             return h
         }
     }
@@ -121,12 +155,23 @@ class VideoWatch(private val scope: CoroutineScope) {
         val w = NativeBridge.nativeVideoWidth()
         val h = NativeBridge.nativeVideoHeight()
         val buf = ByteArray(w * h)
+        // Expanded luminance, reused. 360x288 is 103k pixels, and this used to
+        // be built fresh in the UI on every frame along with a new Bitmap.
+        val argb = IntArray(w * h)
         val stats = LongArray(3)
         _state.value = State(
             active = true, channelMHz = channelMHz, width = w, height = h,
             note = "Searching for sync on %.1f MHz".format(java.util.Locale.US, channelMHz),
         )
         job = scope.launch(Dispatchers.Default) {
+            // Same double buffering as the colour path, for the same reason.
+            val slots = FrameSlots { pw, ph ->
+                android.graphics.Bitmap.createBitmap(
+                    pw, ph, android.graphics.Bitmap.Config.ARGB_8888,
+                )
+            }
+            var picture: android.graphics.Bitmap? = null
+            var pictureSeq = 0L
             var lastFrames = -1
             while (isActive) {
                 delay(POLL_MS)
@@ -135,14 +180,26 @@ class VideoWatch(private val scope: CoroutineScope) {
                 val locked = stats[1] == 1L
                 val lineUs = stats[2] / 1000.0
                 val fresh = frames != lastFrames && NativeBridge.nativeVideoFrame(dev, buf)
-                if (fresh) lastFrames = frames
+                if (fresh) {
+                    lastFrames = frames
+                    // 8-bit luminance to opaque grey, on this thread.
+                    for (i in argb.indices) {
+                        val l = buf[i].toInt() and 0xFF
+                        argb[i] = (0xFF shl 24) or (l shl 16) or (l shl 8) or l
+                    }
+                    val target = slots.next(w, h)
+                    target.setPixels(argb, 0, w, 0, 0, w, h)
+                    picture = target
+                    pictureSeq++
+                }
                 _state.value = State(
                     active = true,
                     channelMHz = channelMHz,
                     locked = locked,
                     frames = frames,
                     lineUs = lineUs,
-                    pixels = if (frames > 0) buf else null,
+                    picture = picture,
+                    pictureSeq = pictureSeq,
                     width = w,
                     height = h,
                     note = when {
@@ -187,11 +244,12 @@ class VideoWatch(private val scope: CoroutineScope) {
 
         val maxW = NativeBridge.nativeColourMaxWidth()
         val maxH = NativeBridge.nativeColourMaxHeight()
-        // One direct buffer for the whole session: the decoder writes into it
-        // and Bitmap.copyPixelsFromBuffer reads it, so a 1.66 MB PAL frame is
-        // never copied through the Java heap.
+        // Staging only, and now touched by this coroutine alone: the decoder
+        // writes into it through JNI and the copy into the bitmap happens a few
+        // lines later on this same thread, so a 1.66 MB PAL frame still never
+        // goes through the Java heap and nothing else can observe it mid-write.
         val rgba = java.nio.ByteBuffer.allocateDirect(maxW * maxH * 4)
-        val seq = LongArray(2)
+        val frameSeq = LongArray(2)
         val stats = LongArray(NativeBridge.COLOUR_STAT_FIELDS)
 
         _state.value = State(
@@ -199,15 +257,46 @@ class VideoWatch(private val scope: CoroutineScope) {
             note = "Searching for sync on %.1f MHz".format(java.util.Locale.US, channelMHz),
         )
         job = scope.launch(Dispatchers.Default) {
+            // Two bitmaps, alternated by FrameSlots. The UI draws the one that
+            // was last published while this thread fills the other, so a frame
+            // is never read while it is being written. They are local to the
+            // coroutine and are never recycled: the UI may still be drawing the
+            // last one when stop() cancels, and recycling it underneath would
+            // take the screen down with it. Letting them be collected costs one
+            // GC pass.
+            val slots = FrameSlots { pw, ph ->
+                android.graphics.Bitmap.createBitmap(
+                    pw, ph, android.graphics.Bitmap.Config.ARGB_8888,
+                )
+            }
+            var picture: android.graphics.Bitmap? = null
+            var pictureSeq = 0L
             var w = 0
             var h = 0
             var seen = 0
             while (isActive) {
                 delay(POLL_MS)
-                val newW = NativeBridge.nativeColourFrame(dev, rgba, seq)
+                val newW = NativeBridge.nativeColourFrame(dev, rgba, frameSeq)
                 if (newW > 0) {
                     w = newW
-                    h = seq[1].toInt()
+                    h = frameSeq[1].toInt()
+                    if (w > 0 && h > 0) {
+                        val target = slots.next(w, h)
+                        // kepyur writes R, G, B, 0xFF per pixel, which is
+                        // exactly ARGB_8888's byte order in memory, so this is
+                        // a straight memcpy with no per-pixel work in Kotlin -
+                        // which a 720x576 frame fifty times a second needs.
+                        rgba.rewind()
+                        rgba.limit(w * h * 4)
+                        target.copyPixelsFromBuffer(rgba)
+                        // clear(), not rewind(): this puts the limit back to
+                        // capacity. Leaving it short would cap every later
+                        // frame at the first frame's size, so a switch from
+                        // NTSC up to PAL would never fill.
+                        rgba.clear()
+                        picture = target
+                        pictureSeq++
+                    }
                 }
                 NativeBridge.nativeColourStats(dev, stats)
                 val frames = stats[0].toInt()
@@ -223,7 +312,8 @@ class VideoWatch(private val scope: CoroutineScope) {
                     width = w,
                     height = h,
                     colourMode = true,
-                    rgba = if (seen > 0 && w > 0) rgba else null,
+                    picture = picture,
+                    pictureSeq = pictureSeq,
                     colour = colour,
                     standard = stats[3].toInt(),
                     lockFraction = stats[4] / 1000f,

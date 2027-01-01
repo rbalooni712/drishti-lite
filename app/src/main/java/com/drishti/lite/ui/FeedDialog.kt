@@ -74,65 +74,127 @@ import kotlin.math.roundToInt
 
 /**
  * The frequency to open a feed on for this popup, or null when there is nothing
- * watchable: the alert is not a drone, or no frequency is known for it.
+ * watchable.
+ *
+ * "Watchable" means an analog composite carrier this build can actually decode,
+ * which is a much narrower thing than "a drone with a frequency":
+ *
+ *  - [ThreatRegistry.Source.FPV] is the only source that is an analog video
+ *    downlink. It is the only one that passes.
+ *  - DIGITAL_VIDEO is precisely the case kepyur cannot decode - digital FPV
+ *    (DJI, HDZero, Walksnail) carries no composite picture.
+ *  - DRONEID is OcuSync, and its own detail line says the telemetry is not
+ *    readable; WIFI and REMOTE_ID are control and telemetry links, not video.
+ *    All three have a real frequency with no picture on it, so offering a feed
+ *    would promise something the decoder cannot deliver.
+ *  - RC_LINK is excluded already by the role check.
+ *
+ * The life check is what makes this "telemetry we can get" rather than
+ * "telemetry we could get": the registry holds an FPV contact for 20 s ACTIVE
+ * and 40 s COASTING, and a coasting contact is one the sweep has already lost.
  */
 fun feedFrequencyFor(st: ScanState, p: AlertPopup): Double? {
     val id = p.threatId ?: return null
     val t = st.threats.firstOrNull { it.id == id } ?: return null
     if (t.role != ThreatRegistry.Role.DRONE) return null
+    if (t.source != ThreatRegistry.Source.FPV) return null
+    if (t.life != ThreatRegistry.Life.ACTIVE) return null
     return t.freqMHz.takeIf { it > 0.0 }
 }
 
 /**
  * "VIEW FEED" for the detection popup, plus the feed window it opens.
  *
- * Renders nothing when the alert has no watchable frequency, so the popup keeps
- * its existing shape for Remote ID and controller-only detections.
+ * Renders nothing unless [feedFrequencyFor] finds a live analog video carrier,
+ * so the popup keeps its existing shape for Remote ID, Wi-Fi, DroneID, digital
+ * FPV and controller-only detections - everything whose picture this build
+ * cannot decode.
  */
 @Composable
 fun ViewFeedAction(st: ScanState, p: AlertPopup) {
     val mhz = feedFrequencyFor(st, p) ?: return
-    var open by remember(p.threatId, p.atMs) { mutableStateOf(false) }
+    // Which feed is open, if any. Keyed on the alert, so acknowledging one and
+    // getting another does not leave a window open on the wrong contact.
+    var openColour by remember(p.threatId, p.atMs) { mutableStateOf(false) }
+    var openMono by remember(p.threatId, p.atMs) { mutableStateOf(false) }
 
     val haveDecoder = remember { runCatching { NativeBridge.nativeColourAvailable() }.getOrDefault(false) }
     val channel = FpvChannels.nearest(mhz)
-    val pauses = ScanController.videoPausesDetection
+    val suffix = channel?.let { " · ${it.name}" } ?: ""
+    val haveRadio = st.radioCount > 0
+    // Monochrome runs at 8 Msps, which fits beside the other radio's sweep, so
+    // it is the one that keeps detection up - but it needs a second radio to do
+    // the sweeping. With one radio there is nothing to keep detecting with and
+    // watchVideo refuses outright, so the button is not offered.
+    val monoKeepsDetection = st.radioCount >= 2
+
+    if (monoKeepsDetection) {
+        OutlinedButton(
+            onClick = { openMono = true },
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text(
+                "VIEW FEED$suffix · KEEPS SCANNING",
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 1.sp,
+                color = DColors.Phosphor,
+            )
+        }
+        Text(
+            "Black and white at 8 Msps - the other radio keeps sweeping its band.",
+            color = DColors.TextDim,
+            fontSize = 10.sp,
+        )
+    }
 
     OutlinedButton(
-        onClick = { open = true },
-        enabled = haveDecoder && st.radioCount > 0,
+        onClick = { openColour = true },
+        enabled = haveDecoder && haveRadio,
         modifier = Modifier.fillMaxWidth(),
     ) {
         Text(
-            if (channel != null) "VIEW FEED · ${channel.name}" else "VIEW FEED",
+            if (monoKeepsDetection) "VIEW IN COLOUR$suffix" else "VIEW FEED$suffix",
             fontSize = 12.sp,
             fontWeight = FontWeight.Bold,
             letterSpacing = 1.sp,
-            color = if (haveDecoder && st.radioCount > 0) DColors.Ice else DColors.TextDim,
+            color = if (haveDecoder && haveRadio) DColors.Ice else DColors.TextDim,
         )
     }
     when {
         !haveDecoder -> Text(
-            "No colour decoder in this build - run fetch-kepyur.sh and rebuild.",
+            "No colour decoder in this build - run fetch-kepyur.sh and rebuild." +
+                if (monoKeepsDetection) " Black and white still works." else "",
             color = DColors.TextDim,
             fontSize = 10.sp,
         )
-        st.radioCount == 0 -> Text(
+        !haveRadio -> Text(
             "No HackRF connected.",
             color = DColors.TextDim,
             fontSize = 10.sp,
         )
-        // Said before it happens, not after. Colour needs 20 Msps, which is the
-        // whole USB port, so a single radio cannot sweep while the picture is up.
-        pauses -> Text(
-            "Opening the feed pauses detection - only one HackRF is connected.",
+        // Said before it happens, not after. Colour needs 20 Msps - 40 MB/s,
+        // the whole of a USB 2 port - so there is always a cost, and which cost
+        // depends on how many radios there are to pay it.
+        ScanController.videoPausesDetection -> Text(
+            "Colour STOPS detection - only one HackRF is connected.",
+            color = DColors.Amber,
+            fontSize = 10.sp,
+        )
+        else -> Text(
+            "Colour takes the whole USB port and will slow or stall the other " +
+                "radio's sweep.",
             color = DColors.Amber,
             fontSize = 10.sp,
         )
     }
 
-    if (open) {
-        FeedDialog(startMHz = mhz, onClose = { open = false })
+    // Never both: the two modes want the same radio at different sample rates,
+    // and the second to open would stop the first mid-frame.
+    if (openMono && !openColour) {
+        FeedDialog(startMHz = mhz, colour = false, onClose = { openMono = false })
+    } else if (openColour) {
+        FeedDialog(startMHz = mhz, colour = true, onClose = { openColour = false })
     }
 }
 
@@ -140,8 +202,13 @@ fun ViewFeedAction(st: ScanState, p: AlertPopup) {
 // The feed window
 // ---------------------------------------------------------------------------
 
+/**
+ * [colour] false decodes luminance only at 8 Msps, which leaves USB bandwidth
+ * for the other radio to keep sweeping - so detection carries on. True decodes
+ * colour at 20 Msps, which takes the whole port.
+ */
 @Composable
-fun FeedDialog(startMHz: Double, onClose: () -> Unit) {
+fun FeedDialog(startMHz: Double, colour: Boolean, onClose: () -> Unit) {
     val context = LocalContext.current
     val settings by ScanController.settings.collectAsStateWithLifecycle()
     val v by ScanController.videoWatch.state.collectAsStateWithLifecycle()
@@ -161,10 +228,16 @@ fun FeedDialog(startMHz: Double, onClose: () -> Unit) {
     var showTuning by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
-        error = ScanController.watchVideoColour(startMHz, tuning.colourOpts())
+        error = if (colour) {
+            ScanController.watchVideoColour(startMHz, tuning.colourOpts())
+        } else {
+            ScanController.watchVideo(startMHz)
+        }
         if (error == null) {
             pushRadio(tuning)
-            pushShift(tuning)
+            // Carrier tracking is a colour-subcarrier control; the monochrome
+            // discriminator has nothing to trim.
+            if (colour) pushShift(tuning)
         }
     }
 
@@ -197,7 +270,7 @@ fun FeedDialog(startMHz: Double, onClose: () -> Unit) {
                     .background(Color.Black),
                 contentAlignment = Alignment.Center,
             ) {
-                val rgba = v.rgba
+                val picture = v.picture
                 when {
                     error != null -> Text(
                         error!!,
@@ -205,11 +278,13 @@ fun FeedDialog(startMHz: Double, onClose: () -> Unit) {
                         fontSize = 12.sp,
                         modifier = Modifier.padding(16.dp),
                     )
-                    rgba != null && v.width > 0 && v.height > 0 -> {
+                    picture != null && v.width > 0 && v.height > 0 -> {
                         val opts = tuning.display
-                        val bmp = remember(v.frames, v.width, v.height) {
-                            toPicture(rgba, v.width, v.height)
-                        }
+                        // The picture arrives finished, so this only wraps it
+                        // for the draw call - no pixel work and no allocation
+                        // of a 1.66 MB bitmap on the Compose thread. Keyed on
+                        // pictureSeq, which moves whenever the bitmap does.
+                        val bmp = remember(v.pictureSeq) { picture.asImageBitmap() }
                         val filter = remember(opts) {
                             if (opts.isIdentity) null
                             else ColorFilter.colorMatrix(
@@ -245,8 +320,18 @@ fun FeedDialog(startMHz: Double, onClose: () -> Unit) {
                     )
                 }
                 Box(Modifier.weight(1f))
-                if (ScanController.videoPausesDetection) {
-                    Text("DETECTION PAUSED", color = DColors.Crimson, fontSize = 10.sp,
+                // What this feed is costing, stated while it costs it.
+                val cost = when {
+                    !colour -> null
+                    ScanController.videoPausesDetection -> "DETECTION STOPPED"
+                    else -> "DETECTION DEGRADED"
+                }
+                if (cost != null) {
+                    Text(cost, color = DColors.Crimson, fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold)
+                    Box(Modifier.width(8.dp))
+                } else {
+                    Text("DETECTION RUNNING", color = DColors.Phosphor, fontSize = 10.sp,
                         fontWeight = FontWeight.Bold)
                     Box(Modifier.width(8.dp))
                 }
@@ -259,12 +344,13 @@ fun FeedDialog(startMHz: Double, onClose: () -> Unit) {
             if (showTuning) {
                 TuningPanel(
                     tuning = tuning,
+                    colour = colour,
                     onChange = { next ->
                         val prev = tuning
                         tuning = next
                         next.save(context)
                         when {
-                            next.needsRestart(prev) -> error = retune(next)
+                            next.needsRestart(prev) -> error = retune(next, colour)
                             else -> {
                                 if (next.needsRadioPush(prev)) pushRadio(next)
                                 if (next.needsPicturePush(prev)) pushPicture(next)
@@ -333,7 +419,7 @@ private fun FeedHeader(v: com.drishti.lite.core.VideoWatch.State, tuning: FeedTu
 // ---------------------------------------------------------------------------
 
 @Composable
-private fun TuningPanel(tuning: FeedTuning, onChange: (FeedTuning) -> Unit) {
+private fun TuningPanel(tuning: FeedTuning, colour: Boolean, onChange: (FeedTuning) -> Unit) {
     var band by remember {
         mutableStateOf(FpvChannels.nearest(tuning.channelMHz)?.band ?: "R")
     }
@@ -377,42 +463,48 @@ private fun TuningPanel(tuning: FeedTuning, onChange: (FeedTuning) -> Unit) {
             onPlus = { onChange(tuning.copy(channelMHz = tuning.channelMHz + 1.0)) },
         )
 
-        Rule("DECODER")
-        Row(
-            Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text("Standard", color = DColors.TextDim, fontSize = 10.sp,
-                modifier = Modifier.weight(1f))
-            FeedTuning.STANDARDS.forEach { (code, label) ->
-                Chip(label, selected = code == tuning.stdForce,
-                    onClick = { onChange(tuning.copy(stdForce = code)) })
+        // The whole decoder block is chroma: a standard to lock the subcarrier
+        // to, a comb to keep colour out of brightness, a carrier trim to hold
+        // the burst. The monochrome discriminator has none of it, so showing
+        // these in mono would offer controls that do nothing.
+        if (colour) {
+            Rule("DECODER")
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("Standard", color = DColors.TextDim, fontSize = 10.sp,
+                    modifier = Modifier.weight(1f))
+                FeedTuning.STANDARDS.forEach { (code, label) ->
+                    Chip(label, selected = code == tuning.stdForce,
+                        onClick = { onChange(tuning.copy(stdForce = code)) })
+                }
             }
-        }
-        SwitchRow("Colour", tuning.colour) { onChange(tuning.copy(colour = it)) }
-        SwitchRow("Comb filter (sharper, more CPU)", tuning.comb) {
-            onChange(tuning.copy(comb = it))
-        }
-        SwitchRow("Smooth lines", tuning.smoothLines) {
-            onChange(tuning.copy(smoothLines = it))
-        }
-        SwitchRow("Auto carrier tracking", tuning.autoShift) {
-            onChange(tuning.copy(autoShift = it))
-        }
-        if (!tuning.autoShift) {
-            LabeledSlider(
-                label = "Carrier trim",
-                valueText = "%+.0f kHz".format(Locale.US, tuning.shiftKHz),
-                value = tuning.shiftKHz,
-                range = -FeedTuning.SHIFT_KHZ_RANGE..FeedTuning.SHIFT_KHZ_RANGE,
-                onChange = { onChange(tuning.copy(shiftKHz = it)) },
-            )
-            Text(
-                "Manual trim: nudge until the picture stops tearing and colour locks.",
-                color = DColors.TextDim,
-                fontSize = 9.sp,
-            )
+            SwitchRow("Colour", tuning.colour) { onChange(tuning.copy(colour = it)) }
+            SwitchRow("Comb filter (sharper, more CPU)", tuning.comb) {
+                onChange(tuning.copy(comb = it))
+            }
+            SwitchRow("Smooth lines", tuning.smoothLines) {
+                onChange(tuning.copy(smoothLines = it))
+            }
+            SwitchRow("Auto carrier tracking", tuning.autoShift) {
+                onChange(tuning.copy(autoShift = it))
+            }
+            if (!tuning.autoShift) {
+                LabeledSlider(
+                    label = "Carrier trim",
+                    valueText = "%+.0f kHz".format(Locale.US, tuning.shiftKHz),
+                    value = tuning.shiftKHz,
+                    range = -FeedTuning.SHIFT_KHZ_RANGE..FeedTuning.SHIFT_KHZ_RANGE,
+                    onChange = { onChange(tuning.copy(shiftKHz = it)) },
+                )
+                Text(
+                    "Manual trim: nudge until the picture stops tearing and colour locks.",
+                    color = DColors.TextDim,
+                    fontSize = 9.sp,
+                )
+            }
         }
 
         Rule("RADIO")
@@ -563,12 +655,16 @@ private fun SwitchRow(label: String, checked: Boolean, onChange: (Boolean) -> Un
  * what knows whether watching pauses detection; the UI does not get to choose
  * a radio for itself.
  */
-private fun retune(next: FeedTuning): String? {
+private fun retune(next: FeedTuning, colour: Boolean): String? {
     ScanController.stopVideo()
-    val err = ScanController.watchVideoColour(next.channelMHz, next.colourOpts())
+    val err = if (colour) {
+        ScanController.watchVideoColour(next.channelMHz, next.colourOpts())
+    } else {
+        ScanController.watchVideo(next.channelMHz)
+    }
     if (err == null) {
         pushRadio(next)
-        pushShift(next)
+        if (colour) pushShift(next)
     }
     return err
 }
@@ -609,19 +705,3 @@ private fun DrawScope.drawPicture(bmp: ImageBitmap, zoom: Float, filter: ColorFi
     )
 }
 
-/**
- * The decoder's RGBA buffer as a bitmap.
- *
- * kepyur writes R, G, B, 0xFF per pixel, which is exactly ARGB_8888's byte
- * order in memory, so copyPixelsFromBuffer takes it without any conversion -
- * no per-pixel work in Kotlin, which a 720x576 frame fifty times a second
- * would not survive.
- */
-private fun toPicture(rgba: java.nio.ByteBuffer, w: Int, h: Int): ImageBitmap {
-    val bmp = android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888)
-    rgba.rewind()
-    rgba.limit(w * h * 4)
-    bmp.copyPixelsFromBuffer(rgba)
-    rgba.rewind()
-    return bmp.asImageBitmap()
-}

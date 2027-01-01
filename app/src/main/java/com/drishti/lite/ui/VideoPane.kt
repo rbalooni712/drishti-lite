@@ -23,16 +23,20 @@ import com.drishti.lite.core.ScanController
 import java.util.Locale
 
 /**
- * The decoded FPV picture.
+ * The decoded monochrome FPV picture, inline under the waterfall.
  *
- * Monochrome, because colour rides a 3.58 MHz subcarrier that needs its own
- * demodulator locked to the burst. A picture without colour is still a
- * picture, and this one is built from the aircraft's own transmission.
+ * Monochrome is not a lesser fallback here, it is the one that coexists with
+ * detection: luminance decodes at 8 Msps (16 MB/s), which leaves room on the
+ * USB port for the other radio to keep sweeping. Colour needs 20 Msps - the
+ * whole port - so it gets its own window and its own warning.
  */
 @Composable
 fun VideoPane() {
     val v by ScanController.videoWatch.state.collectAsStateWithLifecycle()
-    if (!v.active) return
+    // Colour has its own window, opened from the detection popup, and it owns
+    // the stop control while it is up. Showing this frame behind it duplicates
+    // the readout and offers a second STOP for the same radio.
+    if (!v.active || v.colourMode) return
 
     TacticalFrame(
         label = "FPV VIDEO · %.1f MHz".format(Locale.US, v.channelMHz),
@@ -40,9 +44,10 @@ fun VideoPane() {
         accent = if (v.locked) DColors.Phosphor else DColors.Ember,
     ) {
         Column(Modifier.fillMaxWidth()) {
-            val px = v.pixels
-            if (px != null && v.width > 0) {
-                val bmp = remember(v.frames) { toBitmap(px, v.width, v.height) }
+            val pic = v.picture
+            if (pic != null && v.width > 0) {
+                // Arrives finished from the poll thread; this only wraps it.
+                val bmp = remember(v.pictureSeq) { pic.asImageBitmap() }
                 Canvas(Modifier.fillMaxWidth().height(220.dp)) {
                     drawPicture(bmp)
                 }
@@ -68,16 +73,4 @@ private fun DrawScope.drawPicture(bmp: ImageBitmap) {
         image = bmp,
         dstSize = androidx.compose.ui.unit.IntSize(size.width.toInt(), size.height.toInt()),
     )
-}
-
-/** 8-bit luminance to an opaque greyscale bitmap. */
-private fun toBitmap(px: ByteArray, w: Int, h: Int): ImageBitmap {
-    val out = IntArray(w * h)
-    for (i in out.indices) {
-        val l = px[i].toInt() and 0xFF
-        out[i] = (0xFF shl 24) or (l shl 16) or (l shl 8) or l
-    }
-    return android.graphics.Bitmap
-        .createBitmap(out, w, h, android.graphics.Bitmap.Config.ARGB_8888)
-        .asImageBitmap()
 }
