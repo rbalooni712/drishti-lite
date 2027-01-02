@@ -148,6 +148,8 @@ object ScanController {
     private class Radio(val dev: Int, var band: Band) {
         /** Elapsed-realtime when this radio next leaves the sweep to confirm something. */
         var nextDwellAt = 0L
+        /** A carrier that locked once and is waiting for its second look. */
+        var fpvChase: Double? = null
         /** Dwells taken so far, for interleaving DroneID looks with the others. */
         var dwellSeq = 0L
         /** Every sweep track, confirmed or not: the FPV look's candidates. */
@@ -232,6 +234,10 @@ object ScanController {
     private const val FIRST_DWELL_MS = 800L
     private const val DWELL_GAP_MS = 2_000L
     private const val CHASE_GAP_MS = 400L
+    /** Just over FpvConfirmer.MIN_SPAN_MS, so the second lock can count. */
+    private const val FPV_CHASE_GAP_MS = 900L
+    /** How long AUTO stays on 5.8 GHz to finish that second look. */
+    private const val FPV_CHASE_HOLD_MS = 2_000L
     private const val RC_DWELL_S = 0.150
     private const val RC_RATE_HZ = 20_000_000
     private const val RC_RATE_FALLBACK_HZ = 10_000_000
@@ -1577,6 +1583,12 @@ object ScanController {
         // analysed: taking it waits on the analysis, and that would stall
         // the sweep. Video looks do not capture, so they may always go.
         val analysing = rcAnalysing.get() || didAnalysing.get()
+        // A half-confirmed video carrier is finished before any other look.
+        if (!b58) radio.fpvChase = null
+        if (radio.fpvChase != null) {
+            fpvDwell(radio, s)
+            return
+        }
         val seq = radio.dwellSeq++
         // A promising RC look being chased goes first; DroneID waits a turn.
         val did = !analysing && (b58 || rcChaseCentre == null) && synchronized(threatLock) { droneIdHunter.wantsLook(b58, seq, now) }
@@ -1902,7 +1914,9 @@ object ScanController {
     private suspend fun fpvDwell(radio: Radio, s: ScanSettings) {
         val now = System.currentTimeMillis()
         val pinned = synchronized(threatLock) { fpvConfirmer.pinned() }
-        val f = dwellPlanner.fpvCandidates(radio.lastTracks, pinned, now).firstOrNull()
+        val chase = radio.fpvChase
+        radio.fpvChase = null
+        val f = chase ?: dwellPlanner.fpvCandidates(radio.lastTracks, pinned, now).firstOrNull()
         if (f == null) {
             radio.nextDwellAt = SystemClock.elapsedRealtime() + DWELL_GAP_MS
             return
@@ -1932,6 +1946,13 @@ object ScanController {
         val tNow = System.currentTimeMillis()
         val carrier = synchronized(threatLock) { fpvConfirmer.observe(f, locked, lineUs, tNow) }
         if (!locked) { dwellPlanner.fpvMiss(f, tNow); synchronized(threatLock) { sideHunter.noteAnalogMiss(f, tNow) } }
+        // First lock, not yet confirmed: take the second look now rather than
+        // after other looks or a band switch. The confirmation rule is unchanged.
+        if (locked && carrier == null && chase == null) {
+            radio.fpvChase = f
+            radio.nextDwellAt = SystemClock.elapsedRealtime() + FPV_CHASE_GAP_MS
+            bandSwitchAtMs = maxOf(bandSwitchAtMs, SystemClock.elapsedRealtime() + FPV_CHASE_HOLD_MS)
+        }
         if (carrier != null) {
             observeThreat(
                 "fpv:" + carrier.firstMs, ThreatRegistry.Role.DRONE, ThreatRegistry.Source.FPV, "Analog FPV video",

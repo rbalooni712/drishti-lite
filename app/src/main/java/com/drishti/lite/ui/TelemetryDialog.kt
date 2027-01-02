@@ -22,9 +22,13 @@ import java.util.Locale
  * The VIEW FEED button and the drone summary at the top of the video window.
  */
 
-/** A drone with a radio signal of its own. A Remote ID broadcast alone has no frequency. */
+/**
+ * A drone with a video-capable signal. Not one known only by its Wi-Fi network
+ * name, and not a Remote ID broadcast, which has no frequency.
+ */
 fun hasFeed(t: ThreatRegistry.Threat): Boolean =
-    t.role == ThreatRegistry.Role.DRONE && t.freqMHz > 0.0
+    t.role == ThreatRegistry.Role.DRONE && t.freqMHz > 0.0 &&
+        t.source != ThreatRegistry.Source.WIFI
 
 /** The button on a drone's popup and on its card. */
 @Composable
