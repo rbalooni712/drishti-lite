@@ -96,7 +96,7 @@ fun LogScreen(onReplayStarted: () -> Unit) {
                     scope.launch {
                         val zip = withContext(Dispatchers.IO) { SessionLog.zipFolder(dir) }
                         busy = null
-                        if (zip != null) share(ctx, zip, "application/zip", "DRISHTI session ${dir.name}")
+                        if (zip != null) share(ctx, zip, "application/zip", "GUARD session ${dir.name}")
                     }
                 },
                 onDelete = { dir.deleteRecursively(); File(dir.parentFile, "${dir.name}.zip").delete(); refresh++ },
@@ -154,7 +154,7 @@ fun LogScreen(onReplayStarted: () -> Unit) {
             RecordingRow(
                 f,
                 onReplay = { ScanController.startReplay(f); onReplayStarted() },
-                onShare = { share(ctx, f, "application/octet-stream", "DRISHTI recording") },
+                onShare = { share(ctx, f, "application/octet-stream", "GUARD recording") },
                 onDelete = { f.delete(); refresh++ },
             )
         }

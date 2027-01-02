@@ -200,7 +200,7 @@ class SessionLog private constructor(
 
             File(dir, "meta.txt").writeText(
                 buildString {
-                    appendLine("DRISHTI LITE session $stamp")
+                    appendLine("GUARD session $stamp")
                     appendLine("app build      : $versionName")
                     appendLine("started        : ${iso(now)}")
                     appendLine("phone          : ${Build.MANUFACTURER} ${Build.MODEL} (Android ${Build.VERSION.RELEASE}, API ${Build.VERSION.SDK_INT})")

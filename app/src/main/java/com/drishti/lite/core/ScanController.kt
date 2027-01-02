@@ -1235,7 +1235,7 @@ object ScanController {
         Intent(Intent.ACTION_SEND)
             .setType(mime)
             .putExtra(Intent.EXTRA_STREAM, uri)
-            .putExtra(Intent.EXTRA_SUBJECT, "DRISHTI LITE aircraft tracks")
+            .putExtra(Intent.EXTRA_SUBJECT, "GUARD aircraft tracks")
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
     }.getOrNull()
 
@@ -1560,7 +1560,7 @@ object ScanController {
             if (t.detail.isNotBlank()) append("\n").append(t.detail)
             location.last?.let { append("\nYour position %.5f, %.5f".format(Locale.US, it.latitude, it.longitude)) }
         }
-        _state.update { st -> st.copy(popup = AlertPopup(Threat.ALERT, title, body, now, t.id)) }
+        _state.update { st -> st.copy(popup = AlertPopup(Threat.ALERT, title, body, now, t.id, t)) }
         if (::alerts.isInitialized) alerts.fire(Threat.ALERT, "$title: ${t.name}", _settings.value)
         session?.note(now, "$title ${t.id} ${t.name} ${"%.1f".format(Locale.US, t.freqMHz)} MHz ${t.detail}")
     }
@@ -2415,7 +2415,7 @@ object ScanController {
     /** Fires a sample alert so the user can confirm sound and vibration work. */
     fun testAlert() {
         alerts.test(_settings.value)
-        msg("Test alert sent. No sound? Check the phone is not on silent, and that notifications are allowed for DRISHTI LITE.")
+        msg("Test alert sent. No sound? Check the phone is not on silent, and that notifications are allowed for GUARD.")
     }
 
     /**

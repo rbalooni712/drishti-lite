@@ -89,7 +89,7 @@ private fun DrishtiApp() {
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                "DRISHTI LITE",
+                "GUARD",
                 color = DColors.Phosphor,
                 fontWeight = FontWeight.Bold,
                 fontSize = 15.sp,

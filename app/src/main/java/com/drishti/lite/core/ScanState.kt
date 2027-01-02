@@ -49,6 +49,8 @@ data class AlertPopup(
     val atMs: Long,
     /** The threat this popup announces, for its live direction and movement. */
     val threatId: String? = null,
+    /** That threat as announced, so VIEW FEED still has it if it has since gone. */
+    val announced: com.drishti.lite.core.confirm.ThreatRegistry.Threat? = null,
 )
 
 data class ScanState(

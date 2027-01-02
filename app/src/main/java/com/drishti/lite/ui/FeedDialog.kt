@@ -51,7 +51,6 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.drishti.lite.core.AlertPopup
 import com.drishti.lite.core.NativeBridge
 import com.drishti.lite.core.ScanController
 import com.drishti.lite.core.ScanState
@@ -61,7 +60,7 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
- * The live FPV feed, in colour, opened from the detection popup.
+ * The live FPV feed, in colour, opened with VIEW FEED.
  *
  * Detection is untouched: this reads [ScanController.videoWatch] and pushes
  * tuning down to the radio that is already decoding. Closing the window stops
@@ -69,149 +68,28 @@ import kotlin.math.roundToInt
  */
 
 // ---------------------------------------------------------------------------
-// Entry point from DetectionPopup
-// ---------------------------------------------------------------------------
-
-/**
- * The frequency to open a feed on for this popup, or null when there is nothing
- * watchable.
- *
- * "Watchable" means an analog composite carrier this build can actually decode,
- * which is a much narrower thing than "a drone with a frequency":
- *
- *  - [ThreatRegistry.Source.FPV] is the only source that is an analog video
- *    downlink. It is the only one that passes.
- *  - DIGITAL_VIDEO is precisely the case kepyur cannot decode - digital FPV
- *    (DJI, HDZero, Walksnail) carries no composite picture.
- *  - DRONEID is OcuSync, and its own detail line says the telemetry is not
- *    readable; WIFI and REMOTE_ID are control and telemetry links, not video.
- *    All three have a real frequency with no picture on it, so offering a feed
- *    would promise something the decoder cannot deliver.
- *  - RC_LINK is excluded already by the role check.
- *
- * The life check is what makes this "telemetry we can get" rather than
- * "telemetry we could get": the registry holds an FPV contact for 20 s ACTIVE
- * and 40 s COASTING, and a coasting contact is one the sweep has already lost.
- */
-fun feedFrequencyFor(st: ScanState, p: AlertPopup): Double? {
-    val id = p.threatId ?: return null
-    val t = st.threats.firstOrNull { it.id == id } ?: return null
-    if (t.role != ThreatRegistry.Role.DRONE) return null
-    if (t.source != ThreatRegistry.Source.FPV) return null
-    if (t.life != ThreatRegistry.Life.ACTIVE) return null
-    return t.freqMHz.takeIf { it > 0.0 }
-}
-
-/**
- * "VIEW FEED" for the detection popup, plus the feed window it opens.
- *
- * Renders nothing unless [feedFrequencyFor] finds a live analog video carrier,
- * so the popup keeps its existing shape for Remote ID, Wi-Fi, DroneID, digital
- * FPV and controller-only detections - everything whose picture this build
- * cannot decode.
- */
-@Composable
-fun ViewFeedAction(st: ScanState, p: AlertPopup) {
-    val mhz = feedFrequencyFor(st, p) ?: return
-    // Which feed is open, if any. Keyed on the alert, so acknowledging one and
-    // getting another does not leave a window open on the wrong contact.
-    var openColour by remember(p.threatId, p.atMs) { mutableStateOf(false) }
-    var openMono by remember(p.threatId, p.atMs) { mutableStateOf(false) }
-
-    val haveDecoder = remember { runCatching { NativeBridge.nativeColourAvailable() }.getOrDefault(false) }
-    val channel = FpvChannels.nearest(mhz)
-    val suffix = channel?.let { " · ${it.name}" } ?: ""
-    val haveRadio = st.radioCount > 0
-    // Monochrome runs at 8 Msps, which fits beside the other radio's sweep, so
-    // it is the one that keeps detection up - but it needs a second radio to do
-    // the sweeping. With one radio there is nothing to keep detecting with and
-    // watchVideo refuses outright, so the button is not offered.
-    val monoKeepsDetection = st.radioCount >= 2
-
-    if (monoKeepsDetection) {
-        OutlinedButton(
-            onClick = { openMono = true },
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Text(
-                "VIEW FEED$suffix · KEEPS SCANNING",
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = 1.sp,
-                color = DColors.Phosphor,
-            )
-        }
-        Text(
-            "Black and white at 8 Msps - the other radio keeps sweeping its band.",
-            color = DColors.TextDim,
-            fontSize = 10.sp,
-        )
-    }
-
-    OutlinedButton(
-        onClick = { openColour = true },
-        enabled = haveDecoder && haveRadio,
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Text(
-            if (monoKeepsDetection) "VIEW IN COLOUR$suffix" else "VIEW FEED$suffix",
-            fontSize = 12.sp,
-            fontWeight = FontWeight.Bold,
-            letterSpacing = 1.sp,
-            color = if (haveDecoder && haveRadio) DColors.Ice else DColors.TextDim,
-        )
-    }
-    when {
-        !haveDecoder -> Text(
-            "No colour decoder in this build - run fetch-kepyur.sh and rebuild." +
-                if (monoKeepsDetection) " Black and white still works." else "",
-            color = DColors.TextDim,
-            fontSize = 10.sp,
-        )
-        !haveRadio -> Text(
-            "No HackRF connected.",
-            color = DColors.TextDim,
-            fontSize = 10.sp,
-        )
-        // Said before it happens, not after. Colour needs 20 Msps - 40 MB/s,
-        // the whole of a USB 2 port - so there is always a cost, and which cost
-        // depends on how many radios there are to pay it.
-        ScanController.videoPausesDetection -> Text(
-            "Colour STOPS detection - only one HackRF is connected.",
-            color = DColors.Amber,
-            fontSize = 10.sp,
-        )
-        else -> Text(
-            "Colour takes the whole USB port and will slow or stall the other " +
-                "radio's sweep.",
-            color = DColors.Amber,
-            fontSize = 10.sp,
-        )
-    }
-
-    // Never both: the two modes want the same radio at different sample rates,
-    // and the second to open would stop the first mid-frame.
-    if (openMono && !openColour) {
-        FeedDialog(startMHz = mhz, colour = false, onClose = { openMono = false })
-    } else if (openColour) {
-        FeedDialog(startMHz = mhz, colour = true, onClose = { openColour = false })
-    }
-}
-
-// ---------------------------------------------------------------------------
 // The feed window
 // ---------------------------------------------------------------------------
 
 /**
- * [colour] false decodes luminance only at 8 Msps, which leaves USB bandwidth
- * for the other radio to keep sweeping - so detection carries on. True decodes
- * colour at 20 Msps, which takes the whole port.
+ * The video window for one detected drone: picture on top, manual tuning below.
+ *
+ * An analog video contact starts playing at once. Any other drone signal is
+ * digital or encrypted, so the radio is left sweeping until the operator picks
+ * a channel by hand.
  */
 @Composable
-fun FeedDialog(startMHz: Double, colour: Boolean, onClose: () -> Unit) {
+fun FeedDialog(st: ScanState, drone: ThreatRegistry.Threat, onClose: () -> Unit) {
     val context = LocalContext.current
     val settings by ScanController.settings.collectAsStateWithLifecycle()
     val v by ScanController.videoWatch.state.collectAsStateWithLifecycle()
+    val analog = drone.source == ThreatRegistry.Source.FPV
+    // Colour when this build can, which is the only mode a single HackRF has.
+    val colour = remember {
+        st.radioCount < 2 || runCatching { NativeBridge.nativeColourAvailable() }.getOrDefault(false)
+    }
+    val startMHz = drone.freqMHz
+    var started by remember { mutableStateOf(analog) }
 
     var tuning by remember {
         mutableStateOf(
@@ -225,9 +103,9 @@ fun FeedDialog(startMHz: Double, colour: Boolean, onClose: () -> Unit) {
         )
     }
     var error by remember { mutableStateOf<String?>(null) }
-    var showTuning by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
+        if (!analog) return@LaunchedEffect
         error = if (colour) {
             ScanController.watchVideoColour(startMHz, tuning.colourOpts())
         } else {
@@ -241,9 +119,7 @@ fun FeedDialog(startMHz: Double, colour: Boolean, onClose: () -> Unit) {
         }
     }
 
-    // Hand the radio back on every exit path, not just the buttons. The alert
-    // popup that hosts this window disappears the moment the threat is
-    // acknowledged or ages out, which takes this composable with it - without
+    // Hand the radio back on every exit path, not just the buttons - without
     // this the radio would stay on video and the sweep would never resume.
     DisposableEffect(Unit) {
         onDispose { ScanController.stopVideo() }
@@ -259,6 +135,7 @@ fun FeedDialog(startMHz: Double, colour: Boolean, onClose: () -> Unit) {
                 .background(DColors.Bg)
                 .padding(10.dp)
         ) {
+            DroneInfo(st, drone)
             FeedHeader(v, tuning)
 
             Box(
@@ -272,6 +149,14 @@ fun FeedDialog(startMHz: Double, colour: Boolean, onClose: () -> Unit) {
             ) {
                 val picture = v.picture
                 when {
+                    !started -> Text(
+                        "This drone was not detected by an analog video signal. Digital and " +
+                            "encrypted video cannot be shown.\n\nTo look for analog video, pick a " +
+                            "channel below.",
+                        color = DColors.TextDim,
+                        fontSize = 12.sp,
+                        modifier = Modifier.padding(16.dp),
+                    )
                     error != null -> Text(
                         error!!,
                         color = DColors.Ember,
@@ -311,18 +196,10 @@ fun FeedDialog(startMHz: Double, colour: Boolean, onClose: () -> Unit) {
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                TextButton(onClick = { showTuning = !showTuning }) {
-                    Text(
-                        if (showTuning) "HIDE TUNING" else "TUNING",
-                        fontSize = 11.sp,
-                        letterSpacing = 1.sp,
-                        color = DColors.Ice,
-                    )
-                }
                 Box(Modifier.weight(1f))
                 // What this feed is costing, stated while it costs it.
                 val cost = when {
-                    !colour -> null
+                    !colour || !started -> null
                     ScanController.videoPausesDetection -> "DETECTION STOPPED"
                     else -> "DETECTION DEGRADED"
                 }
@@ -341,25 +218,26 @@ fun FeedDialog(startMHz: Double, colour: Boolean, onClose: () -> Unit) {
                 ) { Text("CLOSE", fontSize = 11.sp, color = DColors.Text) }
             }
 
-            if (showTuning) {
-                TuningPanel(
-                    tuning = tuning,
-                    colour = colour,
-                    onChange = { next ->
-                        val prev = tuning
-                        tuning = next
-                        next.save(context)
-                        when {
-                            next.needsRestart(prev) -> error = retune(next, colour)
-                            else -> {
-                                if (next.needsRadioPush(prev)) pushRadio(next)
-                                if (next.needsPicturePush(prev)) pushPicture(next)
-                                if (next.needsShiftPush(prev)) pushShift(next)
-                            }
+            TuningPanel(
+                tuning = tuning,
+                colour = colour,
+                onChange = { next ->
+                    val prev = tuning
+                    tuning = next
+                    next.save(context)
+                    when {
+                        next.needsRestart(prev) -> {
+                            started = true
+                            error = retune(next, colour)
                         }
-                    },
-                )
-            }
+                        else -> {
+                            if (next.needsRadioPush(prev)) pushRadio(next)
+                            if (next.needsPicturePush(prev)) pushPicture(next)
+                            if (next.needsShiftPush(prev)) pushShift(next)
+                        }
+                    }
+                },
+            )
         }
     }
 }

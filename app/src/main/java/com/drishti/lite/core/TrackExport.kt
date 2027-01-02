@@ -82,7 +82,7 @@ class TrackExport(
     fun pointCount(): Int = tracks.values.sumOf { it.points.size }
 
     /** Google Earth / Maps. Lines for flight paths, pins for operators. */
-    fun toKml(title: String = "DRISHTI LITE aircraft tracks"): String = buildString {
+    fun toKml(title: String = "GUARD aircraft tracks"): String = buildString {
         append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
         append("<kml xmlns=\"http://www.opengis.net/kml/2.2\">\n<Document>\n")
         append("  <name>").append(esc(title)).append("</name>\n")
@@ -116,9 +116,9 @@ class TrackExport(
     }
 
     /** GPX 1.1, for anything that reads GPS traces. */
-    fun toGpx(title: String = "DRISHTI LITE aircraft tracks"): String = buildString {
+    fun toGpx(title: String = "GUARD aircraft tracks"): String = buildString {
         append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
-        append("<gpx version=\"1.1\" creator=\"DRISHTI LITE\" xmlns=\"http://www.topografix.com/GPX/1/1\">\n")
+        append("<gpx version=\"1.1\" creator=\"GUARD\" xmlns=\"http://www.topografix.com/GPX/1/1\">\n")
         append("  <metadata><name>").append(esc(title)).append("</name></metadata>\n")
         for (t in tracks.values) {
             t.operator?.let { op ->

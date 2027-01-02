@@ -79,6 +79,10 @@ fun ScanScreen() {
         }
     }
 
+    // The drone whose video window is open. Held here, not in the popup,
+    // so the window stays when the popup is acknowledged or replaced.
+    var viewing by remember { mutableStateOf<ThreatRegistry.Threat?>(null) }
+
     Column(
         Modifier
             .background(DColors.Bg)
@@ -107,7 +111,7 @@ fun ScanScreen() {
         }
         st.df?.let { DirectionPanel(it) }
         MapPane(st)
-        ThreatList(st, nowMs)
+        ThreatList(st, nowMs, onViewFeed = { viewing = it })
         BandSwitch(s, st)
         ControlRow(st, s)
 
@@ -158,7 +162,11 @@ fun ScanScreen() {
         Spacer(Modifier.height(20.dp))
     }
 
-    DetectionPopup(st)
+    DetectionPopup(st, onViewFeed = {
+        viewing = it
+        ScanController.dismissPopup()
+    })
+    viewing?.let { FeedDialog(st, it, onClose = { viewing = null }) }
 }
 
 /** Build, link state and session size — the things to check before trusting a run. */
@@ -197,7 +205,7 @@ private fun StatusHeader(st: ScanState) {
     val rcs = st.threats.count { it.role == ThreatRegistry.Role.RC }
     Column(Modifier.fillMaxWidth().padding(top = 2.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("DRISHTI", color = DColors.Text, fontWeight = FontWeight.Bold, fontSize = 15.sp, letterSpacing = 4.sp)
+            Text("GUARD", color = DColors.Text, fontWeight = FontWeight.Bold, fontSize = 15.sp, letterSpacing = 4.sp)
             Box(Modifier.weight(1f))
             val (label, c) = when {
                 drones + rcs > 0 -> "THREATS DETECTED" to (if (drones > 0) DColors.Crimson else DColors.Amber)
@@ -371,7 +379,7 @@ private fun MapPane(st: ScanState) {
  * wideband, no hopping, no Wi-Fi survey.
  */
 @Composable
-private fun ThreatList(st: ScanState, nowMs: Long) {
+private fun ThreatList(st: ScanState, nowMs: Long, onViewFeed: (ThreatRegistry.Threat) -> Unit) {
     if (st.threats.isEmpty()) return
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         for (t in st.threats) {
@@ -401,12 +409,8 @@ private fun ThreatList(st: ScanState, nowMs: Long) {
                     if (coasting) "Signal lost ${ageS}s ago · still counted" else "ACTIVE · tracked for ${onS / 60}:%02d".format(Locale.US, onS % 60),
                     color = c, fontSize = 11.sp,
                 )
+                if (hasFeed(t)) ViewFeedButton(onClick = { onViewFeed(t) })
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    if (t.source == ThreatRegistry.Source.FPV && ScanController.dualBand) {
-                        OutlinedButton(onClick = { ScanController.watchVideo(t.freqMHz) }) {
-                            Text("WATCH VIDEO", fontSize = 12.sp, color = c)
-                        }
-                    }
                     if (t.freqMHz in 2300.0..6000.0 && st.mode == Mode.LIVE && st.df?.targetId != t.id) {
                         OutlinedButton(onClick = { ScanController.startDirectionFinding(t.id) }) {
                             Text("FIND DIRECTION", fontSize = 12.sp, color = DColors.Ice)
@@ -609,7 +613,7 @@ private fun ContactRow(t: Track, s: ScanSettings) {
 }
 
 @Composable
-private fun DetectionPopup(st: ScanState) {
+private fun DetectionPopup(st: ScanState, onViewFeed: (ThreatRegistry.Threat) -> Unit) {
     val p = st.popup ?: return
     AlertDialog(
         onDismissRequest = { ScanController.dismissPopup() },
@@ -627,7 +631,10 @@ private fun DetectionPopup(st: ScanState) {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(p.detail, color = DColors.Text, fontSize = 13.sp)
                 p.threatId?.let { id -> st.motion[id] }?.let { MotionLines(it, 15.sp) }
-                ViewFeedAction(st, p)
+                // Every drone with a radio signal, not only analog FPV.
+                val drone = p.threatId?.let { id -> st.threats.firstOrNull { it.id == id } ?: p.announced }
+                    ?.takeIf(::hasFeed)
+                if (drone != null) ViewFeedButton(onClick = { onViewFeed(drone) })
             }
         },
         confirmButton = {

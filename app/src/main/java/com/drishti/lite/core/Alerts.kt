@@ -49,7 +49,7 @@ class Alerts(private val ctx: Context) {
             val nm = ctx.getSystemService(NotificationManager::class.java)
             nm.createNotificationChannel(
                 NotificationChannel(CH_SCAN, "Scanning", NotificationManager.IMPORTANCE_LOW).apply {
-                    description = "Shown while DRISHTI LITE is scanning"
+                    description = "Shown while GUARD is scanning"
                 },
             )
             nm.createNotificationChannel(
@@ -70,7 +70,7 @@ class Alerts(private val ctx: Context) {
     fun ongoingNotification(text: String, stopIntent: PendingIntent?): Notification =
         NotificationCompat.Builder(ctx, CH_SCAN)
             .setSmallIcon(R.drawable.ic_stat_drishti)
-            .setContentTitle("DRISHTI LITE scanning")
+            .setContentTitle("GUARD scanning")
             .setContentText(text)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
@@ -102,7 +102,7 @@ class Alerts(private val ctx: Context) {
         if (canNotify()) {
             val n = NotificationCompat.Builder(ctx, CH_ALERT)
                 .setSmallIcon(R.drawable.ic_stat_drishti)
-                .setContentTitle("DRISHTI: ${threat.label}")
+                .setContentTitle("GUARD: ${threat.label}")
                 .setContentText(text)
                 .setStyle(NotificationCompat.BigTextStyle().bigText(text))
                 .setPriority(NotificationCompat.PRIORITY_HIGH)

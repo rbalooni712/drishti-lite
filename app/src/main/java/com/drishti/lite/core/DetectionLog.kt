@@ -98,7 +98,7 @@ class DetectionLog(private val ctx: Context) {
         return Intent(Intent.ACTION_SEND)
             .setType("text/csv")
             .putExtra(Intent.EXTRA_STREAM, uri)
-            .putExtra(Intent.EXTRA_SUBJECT, "DRISHTI LITE detections")
+            .putExtra(Intent.EXTRA_SUBJECT, "GUARD detections")
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
     }
 
